@@ -870,6 +870,7 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
         if (px <= 0 || Math.Abs(px - _edgePadPx) < 0.5) return;
         _edgePadPx = px;
         UpdateSpacerExtent(CurrentZoom);
+        ApplyScrollBarTopInset();
     }
 
     /// <summary>工具栏显示方式变化。横向：顶端偏移即时切换（常驻=P / 收回=0），若正处于 fit 则按新模式倍率瞬时重落（不经过居中锚定缩放）；纵向余量不变。</summary>
@@ -880,6 +881,7 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
         bool wasFitted = Math.Abs(CurrentZoom * 100.0 - oldFit) < 1.0;
         _toolbarAlwaysVisible = alwaysVisible;
         UpdateSpacerExtent(CurrentZoom);
+        ApplyScrollBarTopInset();
         if (!IsHorizontalLayout || _pages.Count == 0) { InvalidateBoth(); return; }
 
         if (wasFitted)
@@ -2745,7 +2747,10 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
         // ── 滚动条滑块拖拽抑制（对齐 Sumatra 快拖静止行为，避免长时间 CPU 风暴）──
         // ScrollViewer 内置 ScrollBar 的 Thumb 拖拽期间抑制渲染请求（缓存瓦片照画、视口照常移动），
         Viewer.Loaded += (s, e) => HookScrollBarThumbs(Viewer);
-        this.Unloaded += (s, e) => _hookedThumbs.Clear(); // 视图重挂载后模板 Thumb 是新实例，清旧引用
+        // 滚动条在 Auto 模式下可晚于 Loaded 生成、或被模板重排改掉 Margin ⇒ 布局后守一次：
+        // 未抓到就重抓；抓到了但 Top 与目标不符就重设（Loaded 首次设置时 ActualHeight 可能仍为 0）。
+        Viewer.LayoutUpdated += Viewer_LayoutUpdatedForScrollBarInset;
+        this.Unloaded += (s, e) => { _hookedThumbs.Clear(); _verticalScrollBar = null; }; // 视图重挂载后模板 Thumb/ScrollBar 是新实例，清旧引用
         // 箭头三态符号的「恒定 2 物理像素」描边：Loaded 后应用一次，并挂 RasterizationScale 变化重算
         Loaded += (s, e) =>
         {
@@ -9157,6 +9162,7 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
     private double _scrollDragLastV = double.NaN;
     private Microsoft.UI.Dispatching.DispatcherQueueTimer? _scrollDragSettleTimer;
     private readonly HashSet<Microsoft.UI.Xaml.Controls.Primitives.Thumb> _hookedThumbs = new();
+    private Microsoft.UI.Xaml.Controls.Primitives.ScrollBar? _verticalScrollBar;
 
     // 递归查找 root 模板树内的全部 Thumb（ScrollViewer 内置纵/横 ScrollBar 的滑块）并订阅拖拽事件。
     private void HookScrollBarThumbs(DependencyObject root)
@@ -9170,8 +9176,41 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
                 th.DragStarted += ScrollBarThumb_DragStarted;
                 th.DragCompleted += ScrollBarThumb_DragCompleted;
             }
+            if (child is Microsoft.UI.Xaml.Controls.Primitives.ScrollBar sb &&
+                sb.Orientation == Orientation.Vertical)
+            {
+                _verticalScrollBar = sb;
+                ApplyScrollBarTopInset();
+            }
             HookScrollBarThumbs(child);
         }
+    }
+
+    /// <summary>布局后守住滚动条让位：Loaded 首次抓取时滚动条可能还没布局（ActualHeight=0），
+    /// 那时设的 Margin 会被后续布局覆盖；Auto 模式也可能换 ScrollBar 实例。</summary>
+    private void Viewer_LayoutUpdatedForScrollBarInset(object? sender, object e)
+    {
+        if (_verticalScrollBar == null)
+        {
+            HookScrollBarThumbs(Viewer);
+            return;
+        }
+        double want = _toolbarAlwaysVisible ? _edgePadPx : 0.0;
+        var m = _verticalScrollBar.Margin;
+        if (Math.Abs(m.Top - want) >= 0.5)
+            _verticalScrollBar.Margin = new Thickness(m.Left, want, m.Right, m.Bottom);
+    }
+
+    /// <summary>常驻工具栏时把原生垂直滚动条顶端让到工具栏下沿。滚动条在 ScrollViewer 模板里铺满整个视口，
+    /// 浮层工具栏会盖住它顶部 P 像素；长文档滑块很小 ⇒ 整个滑块没入工具栏、拖不到。
+    /// 只改滚动条自身的 Margin，不碰 ScrollViewer 的 viewport / 内容几何（那会连带改页坐标与落点）。</summary>
+    private void ApplyScrollBarTopInset()
+    {
+        if (_verticalScrollBar == null) return;
+        double top = _toolbarAlwaysVisible ? _edgePadPx : 0.0;
+        var m = _verticalScrollBar.Margin;
+        if (Math.Abs(m.Top - top) < 0.5) return;
+        _verticalScrollBar.Margin = new Thickness(m.Left, top, m.Right, m.Bottom);
     }
 
     /// <summary>滚动条滑块拖拽开始。两路入口：内置 ScrollBar Thumb 冒泡（本类自捕）+ 分屏 SyncScrollBar（MainPage 转发）。</summary>
