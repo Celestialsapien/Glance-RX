@@ -967,10 +967,10 @@
 
                             <Flyout x:Name="SettingsFlyout" Placement="BottomEdgeAlignedRight" FlyoutPresenterStyle="{StaticResource SettingsFlyoutPresenterStyle}">
 
-                                <!-- 底部预留大留白（特地为平衡上方大片留白而设计，也为日后加"作者主页"等内容留位）：
-                                     以「卡片顶 → 第一个下拉框顶」为顶部参考（实测 ≈70 DIP，含标题行盒与上方 padding），
-                                     底部同步留出 ≈69 DIP（4 presenter + 1 border + 64 panel），使上下留空对应。 -->
-                                <StackPanel x:Name="SettingsFlyoutPanel" Spacing="16" Width="260" Padding="4,4,4,64" KeyDown="SettingsFlyout_KeyDown">
+                                <!-- 底部留白：使「卡片顶 → 首个下拉框顶」(≈70 DIP) 与「末项 → 卡片底」的上下留空对应。
+                                     版本标识的留白按 16 spacing + 20 上边距 + 14 字高 + 14 下边距 = 64 分配，
+                                     保持上下留空对称；BaseMedium 画刷随深/浅主题自动取色。 -->
+                                <StackPanel x:Name="SettingsFlyoutPanel" Spacing="16" Width="260" Padding="4,4,4,14" KeyDown="SettingsFlyout_KeyDown">
 
                                     <!-- 标题行：标题(左) + 「操作指南」按钮(右, 同行右上角)。 -->
                                     <Grid VerticalAlignment="Center">
@@ -1080,6 +1080,12 @@
                                         </ComboBox>
 
                                     </StackPanel>
+
+                                    <!-- 版本标识：留在底部空白区的右下角；不参与命中测试，不吃键盘焦点。 -->
+                                    <TextBlock Text="v1.0.5" HorizontalAlignment="Right"
+                                               Margin="0,20,4,0" FontSize="11"
+                                               Foreground="{ThemeResource SystemControlForegroundBaseMediumBrush}"
+                                               IsHitTestVisible="False"/>
 
                                 </StackPanel>
 
