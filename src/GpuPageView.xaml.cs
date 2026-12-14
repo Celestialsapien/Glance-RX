@@ -2000,7 +2000,10 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
     // 橡皮按扫掠段命中，若这里退回 (0,0) 会凭空拉出一条横跨全屏的线段、擦掉沿途所有笔。
     private Point _lastAnnotVp;
 
-    /// <summary>视口坐标 → 命中页 + 页局部坐标（PDF 点，未旋转）。指针不在任何页矩形内时返回 false。
+    /// <summary>视口坐标 → 锚页 + 页局部坐标（PDF 点，未旋转）。指针落在页内时锚该页；
+    /// 落在页外时锚【点到页矩形最短距离】最小的页（等距取页序小者），坐标仍由该页反解，
+    /// 负值/超页高照常进点串 —— 页外空白处也能起笔，整笔与页内起笔共用同一套页变换。
+    /// 一页都没有时返回 false。
     /// ⚠ 必须与【绘制】同一套视图参数（<see cref="GetViewState"/> + <see cref="_vpW"/><see cref="_vpH"/>）。
     /// Viewer.ZoomFactor/Offset 是被 ChangeView 异步落点的值，在平滑缩放收尾、滚轮镜像、拖拽平移
     /// 这些自管动画期间落后于屏幕实际画出来的变换 ⇒ 用它换算会让笔尖与光标错开，且要等下一次
@@ -2016,6 +2019,8 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
         if (z <= 0) return false;
         CanvasDocToLocal(vp, z, hOff, vOff, out double docX, out double docY);
 
+        GpuPageInfo? nearest = null;
+        double bestD2 = 0;
         foreach (var p in pages)
         {
             if (docY >= p.LayoutRect.Top && docY <= p.LayoutRect.Bottom &&
@@ -2025,8 +2030,18 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
                 PageLocalFromDoc(p, docX, docY, out px, out py);
                 return true;
             }
+            // 点到页矩形的最短距离：超出量取较大者，落在横向/纵向范围内时该分量为 0。
+            // 比距离平方免开方；_pages 按 Index 升序，相等不更新 ⇒ 等距时保留页序小者。
+            var r = p.LayoutRect;
+            double dx = Math.Max(Math.Max(r.Left - docX, docX - r.Right), 0);
+            double dy = Math.Max(Math.Max(r.Top - docY, docY - r.Bottom), 0);
+            double d2 = dx * dx + dy * dy;
+            if (nearest == null || d2 < bestD2) { nearest = p; bestD2 = d2; }
         }
-        return false;
+        if (nearest == null) return false;
+        pageIndex = nearest.Index;
+        PageLocalFromDoc(nearest, docX, docY, out px, out py);
+        return true;
     }
 
     /// <summary>文档坐标(DIP) → 页局部坐标（PDF 点，未旋转坐标系）。旋转时先绕页中心逆旋回去。</summary>
