@@ -1080,8 +1080,10 @@ internal sealed class TileRenderCache : IDisposable
         return 0;
     }
 
-    /// <summary>RenderCache::Paint 1:1：目标层瓦片 BFS，只画视口相交瓦片，未命中请求； gConserveMemory 收尾（FreePage 其他分辨率 + FreeNotVisible）。</summary>
-    public int Paint(int pageNo, Rect pageOnScreen, bool renderMissing, float zoom)
+    /// <summary>RenderCache::Paint 1:1：目标层瓦片 BFS，只画视口相交瓦片，未命中请求； gConserveMemory 收尾（FreePage 其他分辨率 + FreeNotVisible）。
+    /// boundsOverride 非空 = 外壳冻结帧（右键拖拽缩放）传入的整页冻结矩形：冻结几何与当前视口不在同一坐标系，
+    /// 用实时视口裁剪会把缩小/夹边后仍应显示的区域裁成空白；同时跳过按实时几何回收缓存（会误删冻结帧还在用的替身瓦片）。</summary>
+    public int Paint(int pageNo, Rect pageOnScreen, bool renderMissing, float zoom, Rect? boundsOverride = null)
     {
         // zoom 由外壳 Draw 显式传入（与 dest 矩形同一来源/同一时刻）——显示端几何与
         // 请求端（_liveZoom）在 ChangeView 异步落地窗口内可能短暂分叉，显示必须自洽。
@@ -1094,7 +1096,7 @@ internal sealed class TileRenderCache : IDisposable
         pageOnScreen = new Rect(
             Math.Round(pageOnScreen.X), Math.Round(pageOnScreen.Y),
             Math.Round(pageOnScreen.Width), Math.Round(pageOnScreen.Height));
-        Rect bounds = PageFrameViewPort(pageOnScreen);
+        Rect bounds = boundsOverride ?? PageFrameViewPort(pageOnScreen);
 
         var queue = new System.Collections.Generic.List<TilePosition> { new TilePosition(0, 0, 0) };
         int renderDelayMin = TileRenderDelay.Undefined;
@@ -1133,7 +1135,8 @@ internal sealed class TileRenderCache : IDisposable
                 queue.Sort(qi, queue.Count - qi, TileComparer.Instance);
         }
 
-        if (GConserveMemory)
+        // 冻结帧期间不回收：FreePageLocked/FreeNotVisible 都按实时几何判断，冻结画面还在用的替身会被当成不可见删掉。
+        if (GConserveMemory && boundsOverride == null)
         {
             if (!neededScaling)
             {

@@ -822,6 +822,14 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
         _zoomAnimCurrentFactor = z0;
         _zoomAnimCurrentH = _liveZoom > 0 ? _liveH : Viewer.HorizontalOffset;
         _zoomAnimCurrentV = _liveZoom > 0 ? _liveV : Viewer.VerticalOffset;
+        if (fromRightDrag)
+        {
+            // 右键拖拽：瓦片几何/倍率锁在起手帧，逐帧输出同一批瓦片内容；
+            // 每帧只做（冻结几何 → 当前视图）的逐页仿射，切断逐瓦片重算取整/factor 的细碎蠕动。
+            _zoomFreezeZ = z0;
+            _zoomFreezeH = _zoomAnimCurrentH;
+            _zoomFreezeV = _zoomAnimCurrentV;
+        }
     }
 
     /// <summary>当前权威缩放。一律取 _liveZoom（实时镜像）而非 Viewer.ZoomFactor： ChangeView 是异步的，缩放刚提交/动画刚被打断的那几帧里 Viewer.ZoomFactor 仍是【上一个】缩放， 拿它去画画布或算范围，就会先闪回旧倍率、等落地后再跳回来。</summary>
@@ -8760,14 +8768,49 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
         {
             // 瓦片引擎内部全是物理像素、且几何在【未旋转页帧】（与 Sumatra 同单位同帧）。
             double dpi = _dpiScale > 0 ? _dpiScale : 1.0;
-            float zoomPx = (float)(z * 96.0 / 72.0 * dpi);
+            // 右键拖拽：瓦片几何与倍率冻结在起手帧。Paint 的 targetRes / 替身 / factor / 采样取整
+            // 只由 (zoom, pageOnScreen) 决定，冻结后逐帧输出完全相同的瓦片内容；缩放观感由逐页
+            // 仿射承担。页集合仍按当前视图选，Paint 的裁剪框改传整页冻结矩形 —— 否则冻结坐标下的
+            // 当前视口≠(0,0,vpW,vpH)，缩小/夹边露出的区域会被裁成空白。
+            bool tileFrozen = _zoomFromRightDrag && _zoomFreezeZ > 0;
+            double drawZ = tileFrozen ? _zoomFreezeZ : z;
+            double drawH = tileFrozen ? _zoomFreezeH : hOff;
+            double drawV = tileFrozen ? _zoomFreezeV : vOff;
+            float zoomPx = (float)(drawZ * 96.0 / 72.0 * dpi);
             bool renderMissing = !_isSmoothZooming && !_isRightZooming;
             int rot = _rotation;
             var savedTransform = ds.Transform;
             foreach (var (p, dest) in visible)
             {
                 ds.FillRectangle(dest, _placeholderColor);
-                PageFrameForTiles(dest, out var pageOnScreenPx, out var pivot);
+
+                Rect pageOnScreenPx;
+                Vector2 pivot;
+                if (tileFrozen)
+                {
+                    Rect tileDest = ComputePageDest(p.Index, drawZ, drawH, drawV);
+                    PageFrameForTiles(tileDest, out pageOnScreenPx, out _);
+                    PageFrameForTiles(dest, out _, out pivot);   // 旋转枢轴取落定帧几何，与解冻后的实时路径一致
+                }
+                else
+                {
+                    PageFrameForTiles(dest, out pageOnScreenPx, out pivot);
+                }
+
+                Matrix3x2 pageXf = savedTransform;
+                if (tileFrozen)
+                {
+                    // 冻结页取整矩形 → 当前视图【连续】页矩形（未旋转页帧，DIP）。
+                    // 目标是连续值而非取整值：拖动全程无取整阶梯；落定时只差实时路径最后那一次
+                    // 取整（≤0.5 物理像素），不会像按倍率缩放取整误差那样被放大成可见位移。
+                    var liveUn = PageUnrotatedRect(dest);
+                    float sx = (float)(liveUn.Width * dpi / Math.Max(1.0, pageOnScreenPx.Width));
+                    float sy = (float)(liveUn.Height * dpi / Math.Max(1.0, pageOnScreenPx.Height));
+                    float mx = (float)(liveUn.X - sx * (pageOnScreenPx.X / dpi));
+                    float my = (float)(liveUn.Y - sy * (pageOnScreenPx.Y / dpi));
+                    pageXf = pageXf * Matrix3x2.CreateScale(sx, sy)
+                                    * Matrix3x2.CreateTranslation(mx, my);
+                }
                 if (rot != 0)
                 {
                     var rotM = Matrix3x2.CreateRotation((float)(rot * Math.PI / 180.0), pivot);
@@ -8782,11 +8825,12 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
                         if (fdx != 0f || fdy != 0f)
                             rotM = rotM * Matrix3x2.CreateTranslation(fdx, fdy);   // 行向量约定：v*(R*T)=先 R 后 T
                     }
-                    ds.Transform = savedTransform * rotM;
+                    pageXf = pageXf * rotM;
                 }
-                try { cache.Paint(p.Index, pageOnScreenPx, renderMissing, zoomPx); }
+                ds.Transform = pageXf;
+                try { cache.Paint(p.Index, pageOnScreenPx, renderMissing, zoomPx, tileFrozen ? pageOnScreenPx : null); }
                 catch { }
-                if (rot != 0) ds.Transform = savedTransform;
+                ds.Transform = savedTransform;
             }
         }
         else
@@ -9363,6 +9407,11 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
 
     private bool _isDragPanning;
     private bool _isRightZooming;
+    // 右键拖拽缩放的瓦片几何冻结基准（起手帧的 zoom/offset）。期间 targetRes / 替身 / factor /
+    // 采样取整全部恒定，缩放观感由逐页仿射承担；_zoomFromRightDrag 归零（落定/打断）即解冻。
+    private double _zoomFreezeZ;
+    private double _zoomFreezeH;
+    private double _zoomFreezeV;
     private Point _dragStartPos;
     private double _dragStartH;
     private double _dragStartV;
