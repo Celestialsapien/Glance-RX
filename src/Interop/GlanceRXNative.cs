@@ -173,6 +173,15 @@ public static class GlanceRXNative
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern void memory_free(IntPtr ptr, ulong len = 0);
 
+    /// <summary>零初始化原生缓冲（与 memory_free(ptr, len) 配套）：批量瓦片切块给每颗瓦片分配独立缓冲。</summary>
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern IntPtr memory_alloc(ulong len);
+
+    /// <summary>从 BGRA 大缓冲复制子矩形到紧凑目标缓冲（批量渲染结果切瓦片）。</summary>
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern void copy_bgra_rect(
+        IntPtr src, uint srcW, uint relX, uint relY, IntPtr dst, uint w, uint h);
+
     // ========================================================================
 
     /// <summary>Marshal a .NET string to a UTF-8 encoded C string pointer. The returned pointer must be freed with FreeUtf8() or Marshal.FreeHGlobal().</summary>

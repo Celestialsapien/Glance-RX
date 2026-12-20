@@ -61,7 +61,7 @@ internal sealed class BitmapCacheEntry
     // ⚠ 与 Sumatra 1:1 的关键：Sumatra 的瓦片像素是 MuPDF 分配的 native Pixmap，
     public IntPtr Pixels;
     public int PixelsLen;                          // memory_free 所需长度（= BitmapW*BitmapH*4）
-    public int BitmapW, BitmapH;
+    public int BitmapW, BitmapH;                   // 瓦片尺寸（=缓冲尺寸；缓存键/显示几何用）
     public Microsoft.Graphics.Canvas.CanvasBitmap? Gpu;
     public int GpuBytes;                                  // 该 GPU 副本的字节数（诊断记账用；UMA 上即系统内存占用）
     public bool OutOfDate;
@@ -95,7 +95,8 @@ internal sealed class PageRenderRequest
     public int PageNo;
     public int Rotation;
     public float Zoom;
-    public TilePosition Tile;
+    public TilePosition Tile;           // 批量请求时取首颗瓦片（仅作标识/回退），实际集合见 BatchTiles
+    public TilePosition[]? BatchTiles;  // 非空 = 同页同 zoom 的可见目标瓦片合并渲染（X0..Y1 为并集矩形）
 
     public int DevW, DevH, X0, Y0, X1, Y1;
 
@@ -139,12 +140,16 @@ internal interface ITileRenderHost
 
     /// <summary>BlitPixmapRegion 对应物（仅 UI 线程 Draw 帧内调用）。 target = 视口物理像素矩形；source = 位图内像素矩形（源索引必须用位图像素， 不能是 DIP —— 这是 Win2D DrawImage 的源/目标异单位陷阱）。</summary>
     void DrawTileBitmap(BitmapCacheEntry entry, Rect target, Rect source);
+
+    /// <summary>仅把 CPU 位图上传为 GPU 副本（仅 UI 线程）。冻结预览保持期间对已就绪瓦片分帧预上传，避免切换帧集中拷贝卡顿。</summary>
+    void PrepareTileBitmap(BitmapCacheEntry entry);
 }
 
 internal sealed class TileRenderCache : IDisposable
 {
     public const int KMaxPageRequests = 8;
     public const int KMaxBitmapsCached = 128;
+
     public const int KMaxRenderThreads = 32;
     public const int KMaxPredictiveRequests = 4;
     private const int KInvalidZoom = -1;
@@ -197,6 +202,18 @@ internal sealed class TileRenderCache : IDisposable
         private static extern int GetSystemMetrics(int nIndex);
     }
 
+    /// <summary>缓存 zoom 键等价：允许 ±2 ulp 差。ScrollViewer.ZoomFactor 的 float 回读与提交值可差 1 ulp，
+    /// 该差下设备页/瓦片取整相同、位图几何一致，不应被当成未命中（否则目标瓦片白渲染一轮）。</summary>
+    private static bool ZoomKeyMatches(float a, float b)
+    {
+        if (a == b) return true;
+        if (a <= 0f || b <= 0f) return false;
+        int ia = BitConverter.SingleToInt32Bits(a);
+        int ib = BitConverter.SingleToInt32Bits(b);
+        int d = ia > ib ? ia - ib : ib - ia;
+        return d <= 2;
+    }
+
     private BitmapCacheEntry? FindLocked(object dm, int pageNo, int rotation, float zoom, TilePosition? tile)
     {
         rotation = NormalizeRotation(rotation);
@@ -204,7 +221,7 @@ internal sealed class TileRenderCache : IDisposable
         {
             var e = _cache[i]!;
             if (dm == e.Dm && pageNo == e.PageNo && rotation == e.Rotation &&
-                (KInvalidZoom == zoom || zoom == e.Zoom) &&
+                (KInvalidZoom == zoom || ZoomKeyMatches(zoom, e.Zoom)) &&
                 (tile is null || e.Tile.Equals(tile.Value)))
             {
                 e.Refs++;
@@ -314,11 +331,15 @@ internal sealed class TileRenderCache : IDisposable
 
     /// <summary>RenderCache::Add：先 FreePage 同瓦片（不同 zoom/rotation），再腾坑，再入缓存。 返回 true = 缓存已接管 native 缓冲所有权；false = 腾不出坑，调用方须自行 FreeTilePixels。</summary>
     private bool AddLocked(PageRenderRequest req, IntPtr pixels, int len, int w, int h)
+        => AddEntryLocked(req, req.Tile, pixels, len, w, h);
+
+    /// <summary>单颗瓦片入缓存（单瓦片/批量切块共用）：调用方交出的 pixels 在返回 true 时归缓存所有。w/h 是瓦片尺寸。</summary>
+    private bool AddEntryLocked(PageRenderRequest req, TilePosition tile, IntPtr pixels, int len, int w, int h)
     {
         req.Rotation = NormalizeRotation(req.Rotation);
 
         // 同一瓦片可能已有不同 zoom/rotation 的旧图 → 先释放。
-        FreePageLocked(req.Dm, req.PageNo, req.Tile);
+        FreePageLocked(req.Dm, req.PageNo, tile);
 
         bool hasSpace = FreeIfFullLocked(req);
         if (!hasSpace || _cacheCount >= KMaxBitmapsCached)
@@ -332,7 +353,7 @@ internal sealed class TileRenderCache : IDisposable
             PageNo = req.PageNo,
             Rotation = req.Rotation,
             Zoom = req.Zoom,
-            Tile = req.Tile,
+            Tile = tile,
             Pixels = pixels,
             PixelsLen = len,
             BitmapW = w,
@@ -563,6 +584,35 @@ internal sealed class TileRenderCache : IDisposable
         return true;
     }
 
+    /// <summary>请求是否覆盖给定瓦片：批量请求看 BatchTiles，单瓦片请求看 Tile。</summary>
+    private static bool RequestCoversTile(PageRenderRequest req, object dm, int pageNo, TilePosition tile)
+    {
+        if (req.Dm != dm || req.PageNo != pageNo) return false;
+        var bt = req.BatchTiles;
+        if (bt == null) return req.Tile.Equals(tile);
+        for (int i = 0; i < bt.Length; i++)
+            if (bt[i].Equals(tile)) return true;
+        return false;
+    }
+
+    /// <summary>该瓦片是否已有同页同 zoom 的在途或排队请求覆盖（批量/单瓦片均可）。调用方须持 _requestAccess。</summary>
+    private bool PendingCoversTileLocked(object dm, int pageNo, float zoom, TilePosition tile)
+    {
+        for (int i = 0; i < _nRenderThreads; i++)
+        {
+            var cr = _curReqs[i];
+            if (cr != null && !cr.Abort && ZoomKeyMatches(cr.Zoom, zoom) && RequestCoversTile(cr, dm, pageNo, tile))
+                return true;
+        }
+        for (int i = 0; i < _requestCount; i++)
+        {
+            var r = _requests[i]!;
+            if (ZoomKeyMatches(r.Zoom, zoom) && RequestCoversTile(r, dm, pageNo, tile))
+                return true;
+        }
+        return false;
+    }
+
     /// <summary>RenderCache::RequestRendering(dm,pageNo)：res≤1 才整页请求（res==1 连带第一行第二块）。</summary>
     public void RequestRendering(object dm, int pageNo)
     {
@@ -579,7 +629,7 @@ internal sealed class TileRenderCache : IDisposable
     }
 
     public void RequestRendering(object dm, int pageNo, TilePosition tile, bool clearQueueForPage = true,
-        int[]? predictivePages = null, int predictiveOriginPageNo = 0)
+        int[]? predictivePages = null, int predictiveOriginPageNo = 0, float? zoomOverride = null)
     {
         if (_host.PauseRendering) return;
 
@@ -594,15 +644,14 @@ internal sealed class TileRenderCache : IDisposable
 
             // Sumatra 在这里用 dm->GetRotation()（它的位图已烘入 rotation，必须分键）。
             int rotation = NormalizeRotation(0);
-            float zoom = _host.ZoomReal(pageNo);
+            float zoom = zoomOverride ?? _host.ZoomReal(pageNo);
 
             for (int i = 0; i < _nRenderThreads; i++)
             {
                 var cr = _curReqs[i];
-                bool isRenderingTile = cr != null && !cr.Abort && cr.PageNo == pageNo && cr.Dm == dm && cr.Tile.Equals(tile);
-                if (isRenderingTile)
+                if (cr != null && !cr.Abort && RequestCoversTile(cr, dm, pageNo, tile))
                 {
-                    if (cr!.Zoom == zoom && cr.Rotation == rotation)
+                    if (ZoomKeyMatches(cr.Zoom, zoom) && cr.Rotation == rotation)
                         return;
                     AbortCurrentRequestLocked(i);
                 }
@@ -614,15 +663,16 @@ internal sealed class TileRenderCache : IDisposable
             for (int i = 0; i < _requestCount; i++)
             {
                 var req = _requests[i]!;
-                if (req.PageNo == pageNo && req.Dm == dm && req.Tile.Equals(tile))
+                if (RequestCoversTile(req, dm, pageNo, tile))
                 {
-                    if (req.Zoom == zoom && req.Rotation == rotation)
+                    if (ZoomKeyMatches(req.Zoom, zoom) && req.Rotation == rotation)
                     {
                         var tmp = _requests[_requestCount - 1]!;
                         _requests[_requestCount - 1] = req;
                         _requests[i] = tmp;
+                        return;
                     }
-                    else
+                    if (req.BatchTiles == null)
                     {
                         // 同瓦片不同 zoom → 原位改参（Sumatra 原样）。
                         // ⚠ Sumatra 的 req 只存 zoom/rotation，设备几何在渲染线程里按 zoom
@@ -633,8 +683,8 @@ internal sealed class TileRenderCache : IDisposable
                             out int devW2, out int devH2, out int x02, out int y02, out int x12, out int y12);
                         req.DevW = devW2; req.DevH = devH2;
                         req.X0 = x02; req.Y0 = y02; req.X1 = x12; req.Y1 = y12;
+                        return;
                     }
-                    return;
                 }
             }
 
@@ -644,6 +694,165 @@ internal sealed class TileRenderCache : IDisposable
             }
 
             Render(dm, pageNo, rotation, zoom, tile, predictivePages, predictiveOriginPageNo);
+        }
+    }
+
+    /// <summary>【保底 res0 底图】确保可见页有一张整页低清图常驻缓存，替身缩放时垫底填缝。
+    /// 低 zoom = 整页装进视口（pt→px），与当前倍率无关；只在缺失时请求一次。
+    /// 用【专用 tile 键 Col=ushort.MaxValue】（Res=0）：与主路径 res0 (0,0,0) 完全隔离，
+    ///   请求队列不互相改参、AddEntry 的 FreePage 不互相顶掉；缩到最小时二者共存不闪白。
+    /// 绘制时走 PaintTile 的保底回退查找命中；页滚出可见范围后由 FreeNotVisible 回收。</summary>
+    public void EnsureFallbackBase(int pageNo)
+    {
+        if (_host.PauseRendering) return;
+        var tile = new TilePosition(0, 0, ushort.MaxValue);   // 保底专用键
+
+        // 纯查询：不增 Refs（FindLocked 会 Refs++，这里不能直接用它）
+        lock (_cacheAccess)
+        {
+            bool found = false;
+            for (int i = 0; i < _cacheCount; i++)
+            {
+                var e = _cache[i]!;
+                if (e.Dm == _host && e.PageNo == pageNo && e.Tile.Equals(tile) && e.HasBitmap)
+                { found = true; break; }
+            }
+            if (found) return;
+        }
+
+        double ptW = _host.PageWidthPt(pageNo), ptH = _host.PageHeightPt(pageNo);
+        var vp = _host.ViewPortSize;
+        if (ptW <= 0 || ptH <= 0 || vp.Width <= 0 || vp.Height <= 0) return;
+        // 整页装进视口，留 5% 余量；这是"低清"整页图的固定倍率，与主倍率无关
+        float baseZoom = (float)(Math.Min(vp.Width / ptW, vp.Height / ptH) * 0.95);
+        if (baseZoom <= 0) return;
+
+        // clearQueueForPage:false → 不冲掉当前视图正在请求的精确瓦片
+        RequestRendering(_host, pageNo, tile, clearQueueForPage: false, zoomOverride: baseZoom);
+    }
+
+    /// <summary>可见目标瓦片拉取（缩放 hold 的预取/落定、平移与滚轮滚动）：把视口内缺图的 targetRes 瓦片
+    /// 合并成一次 union 渲染（批量）。在途/排队请求已覆盖的瓦片逐颗剔除，新露出的缺图可继续追加批次。返回是否已全部就绪。</summary>
+    public bool RequestVisibleTargetTiles(object dm, int pageNo, Rect pageOnScreen, float zoom)
+    {
+        if (_host.PauseRendering) return false;
+        // 保底 res0：可见页先确保有一张整页低清底图（替身缩放时垫底填缝），与缺图请求并行。
+        EnsureFallbackBase(pageNo);
+        var tiles = new System.Collections.Generic.List<TilePosition>();
+        CollectVisibleTargetTiles(pageNo, pageOnScreen, zoom, tiles);
+
+        var missing = new System.Collections.Generic.List<TilePosition>();
+        foreach (var t in tiles)
+        {
+            bool ok;
+            lock (_cacheAccess)
+            {
+                var e = FindLocked(_host, pageNo, 0, zoom, t);
+                ok = e != null && e.HasBitmap;
+                if (e != null) DropCacheEntryLocked(e);
+            }
+            if (!ok) missing.Add(t);
+        }
+        if (missing.Count == 0) return true;
+
+        // 逐颗剔除已有在途/排队请求（批量或单瓦片）覆盖的瓦片，只对真正无人管的缺图组批。
+        lock (_requestAccess)
+        {
+            int w = 0;
+            for (int i = 0; i < missing.Count; i++)
+            {
+                if (PendingCoversTileLocked(dm, pageNo, zoom, missing[i])) continue;
+                if (w != i) missing[w] = missing[i];
+                w++;
+            }
+            if (w < missing.Count) missing.RemoveRange(w, missing.Count - w);
+        }
+        if (missing.Count == 0) return false;
+
+        GetTileRectDevice(pageNo, zoom, missing[0],
+            out int devW, out int devH, out int ux0, out int uy0, out int ux1, out int uy1);
+        for (int i = 1; i < missing.Count; i++)
+        {
+            GetTileRectDevice(pageNo, zoom, missing[i],
+                out _, out _, out int tx0, out int ty0, out int tx1, out int ty1);
+            if (tx0 < ux0) ux0 = tx0;
+            if (ty0 < uy0) uy0 = ty0;
+            if (tx1 > ux1) ux1 = tx1;
+            if (ty1 > uy1) uy1 = ty1;
+        }
+        RequestBatchRendering(dm, pageNo, zoom, missing.ToArray(), devW, devH, ux0, uy0, ux1, uy1);
+        return false;
+    }
+
+    /// <summary>批量请求入队（同页同 zoom 同 targetRes 的一组可见瓦片）：渲染并集矩形一次，worker 完成后按瓦片切块入缓存。</summary>
+    private void RequestBatchRendering(object dm, int pageNo, float zoom, TilePosition[] tiles,
+        int devW, int devH, int x0, int y0, int x1, int y1)
+    {
+        if (_host.PauseRendering) return;
+        lock (_requestAccess)
+        {
+            for (int i = 0; i < _nRenderThreads; i++)
+            {
+                var cr = _curReqs[i];
+                if (cr != null && cr.Dm == dm && !_host.PageVisibleNearby(cr.PageNo))
+                    AbortCurrentRequestLocked(i);
+            }
+
+            PageRenderRequest newRequest;
+            if (_requestCount == KMaxPageRequests)
+            {
+                var oldest = _requests[0]!;
+                if (oldest.FinishedCb != null)
+                {
+                    oldest.Abort = true;
+                    oldest.ErrorCode = 0;
+                    oldest.FinishedCb.Invoke(oldest);
+                }
+                for (int i = 0; i < KMaxPageRequests - 1; i++)
+                    _requests[i] = _requests[i + 1];
+                newRequest = new PageRenderRequest();
+                _requests[KMaxPageRequests - 1] = newRequest;
+            }
+            else
+            {
+                newRequest = new PageRenderRequest();
+                _requests[_requestCount] = newRequest;
+                _requestCount++;
+            }
+
+            newRequest.Dm = dm;
+            newRequest.PageNo = pageNo;
+            newRequest.Rotation = NormalizeRotation(0);
+            newRequest.Zoom = zoom;
+            newRequest.Tile = tiles[0];
+            newRequest.BatchTiles = tiles;
+            newRequest.DevW = devW;
+            newRequest.DevH = devH;
+            newRequest.X0 = x0;
+            newRequest.Y0 = y0;
+            newRequest.X1 = x1;
+            newRequest.Y1 = y1;
+            newRequest.Abort = false;
+            newRequest.Timestamp = (ulong)Environment.TickCount64;
+            newRequest.ErrorCode = 0;
+            newRequest.PredictiveOriginPageNo = 0;
+            newRequest.NPredictiveRequests = 0;
+            newRequest.FinishedCb = OnRenderFinished;
+            _startRendering.Release();
+
+            if (_idleThreads == 0 && _nRenderThreads < _maxRenderThreads)
+            {
+                int idx = _nRenderThreads;
+                var t = new Thread(RenderCacheThread)
+                {
+                    IsBackground = true,
+                    Name = "RenderCacheThread",
+                    Priority = ThreadPriority.BelowNormal
+                };
+                _renderThreads[idx] = t;
+                t.Start(idx);
+                _nRenderThreads++;
+            }
         }
     }
 
@@ -781,13 +990,13 @@ internal sealed class TileRenderCache : IDisposable
             for (int i = 0; i < _nRenderThreads; i++)
             {
                 var cr = _curReqs[i];
-                bool isRenderingTile = cr != null && !cr.Abort && cr.PageNo == pageNo && cr.Dm == dm && cr.Tile.Equals(tile);
-                if (isRenderingTile) return (int)(now - cr!.Timestamp);
+                if (cr != null && !cr.Abort && RequestCoversTile(cr, dm, pageNo, tile))
+                    return (int)(now - cr.Timestamp);
             }
             for (int i = 0; i < _requestCount; i++)
             {
                 var req = _requests[i]!;
-                if (req.PageNo == pageNo && req.Dm == dm && req.Tile.Equals(tile))
+                if (RequestCoversTile(req, dm, pageNo, tile))
                     return (int)(now - req.Timestamp);
             }
             return TileRenderDelay.Undefined;
@@ -803,6 +1012,8 @@ internal sealed class TileRenderCache : IDisposable
         var src = _requests[idx]!;
         req.Dm = src.Dm; req.PageNo = src.PageNo; req.Rotation = src.Rotation; req.Zoom = src.Zoom;
         req.Tile = src.Tile;
+        req.BatchTiles = src.BatchTiles;
+        src.BatchTiles = null;
         req.DevW = src.DevW; req.DevH = src.DevH;
         req.X0 = src.X0; req.Y0 = src.Y0; req.X1 = src.X1; req.Y1 = src.Y1;
         req.Abort = src.Abort;
@@ -880,6 +1091,33 @@ internal sealed class TileRenderCache : IDisposable
         }
     }
 
+    /// <summary>作废旧手势的目标批量预取（新手势/打断吞掉旧手势）：在途 Abort、排队移除；普通单瓦片请求不受影响。</summary>
+    public void CancelBatchRendering(object dm)
+    {
+        lock (_requestAccess)
+        {
+            for (int i = 0; i < _nRenderThreads; i++)
+            {
+                var cr = _curReqs[i];
+                if (cr != null && cr.Dm == dm && cr.BatchTiles != null)
+                    AbortCurrentRequestLocked(i);
+            }
+            int w = 0;
+            for (int i = 0; i < _requestCount; i++)
+            {
+                var r = _requests[i]!;
+                if (r.Dm == dm && r.BatchTiles != null)
+                {
+                    r.Abort = true;
+                    continue;
+                }
+                if (w != i) _requests[w] = r;
+                w++;
+            }
+            _requestCount = w;
+        }
+    }
+
     private void ClearQueueForDisplayModelLocked(object? dm, int? pageNo, TilePosition? tile)
     {
         int reqCount = _requestCount;
@@ -916,6 +1154,48 @@ internal sealed class TileRenderCache : IDisposable
         {
             try { GlanceRX.Interop.GlanceRXCookie.Abort(cr.Cookie); } catch { }
         }
+    }
+
+    /// <summary>批量渲染结果切块入缓存：从 union BGRA 按每颗瓦片设备矩形复制成独立 native 缓冲并 AddEntry。
+    /// 任一颗切块/入缓存失败置 ErrorCode=1（仍继续其余瓦片，成功后缺的由下一轮请求补）。</summary>
+    private void CommitBatchOnWorker(PageRenderRequest req, IntPtr unionPtr, int unionW, int unionH)
+    {
+        var tiles = req.BatchTiles!;
+        bool anyFail = false;
+        for (int i = 0; i < tiles.Length; i++)
+        {
+            TilePosition tile = tiles[i];
+            GetTileRectDevice(req.PageNo, req.Zoom, tile, out _, out _, out int tx0, out int ty0, out int tx1, out int ty1);
+            int tw = tx1 - tx0, th = ty1 - ty0;
+            int rx = tx0 - req.X0, ry = ty0 - req.Y0;
+            if (tw <= 0 || th <= 0 ||
+                rx < 0 || ry < 0 || rx + tw > unionW || ry + th > unionH)
+            {
+                anyFail = true;
+                continue;
+            }
+            int len = tw * th * 4;
+            IntPtr dst = GlanceRX.Interop.GlanceRXNative.memory_alloc((ulong)len);
+            if (dst == IntPtr.Zero) { anyFail = true; continue; }
+            try
+            {
+                GlanceRX.Interop.GlanceRXNative.copy_bgra_rect(unionPtr, (uint)unionW, (uint)rx, (uint)ry, dst, (uint)tw, (uint)th);
+            }
+            catch
+            {
+                GlanceRX.Interop.GlanceRXNative.memory_free(dst, (ulong)len);
+                anyFail = true;
+                continue;
+            }
+            bool owned;
+            lock (_cacheAccess) owned = AddEntryLocked(req, tile, dst, len, tw, th);
+            if (!owned)
+            {
+                _host.FreeTilePixels(dst, len);
+                anyFail = true;
+            }
+        }
+        req.ErrorCode = anyFail ? 1 : 0;
     }
 
     private void RenderCacheThread(object? data)
@@ -995,6 +1275,16 @@ internal sealed class TileRenderCache : IDisposable
                 continue;
             }
 
+            if (req.BatchTiles != null)
+            {
+                // 批量：union 渲染结果在 worker 内切成每颗瓦片独立缓冲入缓存；union 缓冲本身即释放。
+                try { CommitBatchOnWorker(req, tilePtr, w, h); }
+                catch { req.ErrorCode = 1; }
+                _host.FreeTilePixels(tilePtr, len);
+                req.FinishedCb?.Invoke(req);
+                continue;
+            }
+
             bool owned = false;
             try
             {
@@ -1026,6 +1316,13 @@ internal sealed class TileRenderCache : IDisposable
             // 未命中 → 任意 zoom 的同位瓦片当替身（缩放过渡帧的来源）。
             if (isTargetRes) neededScaling = true;
             lock (_cacheAccess) entry = FindLocked(_host, pageNo, 0, KInvalidZoom, tile);
+            // 保底回退：仅 res0 时，再用专用键 Col=MaxValue 找整页低清底图（与主 res0 隔离，互不顶掉）。
+            // res0 的 tileOnScreenFull 即整页矩形，factor/坐标天然正确。
+            if (entry == null && tile.Res == 0)
+            {
+                var baseTile = new TilePosition(0, 0, ushort.MaxValue);
+                lock (_cacheAccess) entry = FindLocked(_host, pageNo, 0, KInvalidZoom, baseTile);
+            }
             renderDelay = GetRenderDelay(_host, pageNo, tile);
             bool undef = TileRenderDelay.Undefined == renderDelay;
             if (renderMissing && undef && !IsRenderQueueFull)
@@ -1082,9 +1379,12 @@ internal sealed class TileRenderCache : IDisposable
 
     /// <summary>RenderCache::Paint 1:1：目标层瓦片 BFS，只画视口相交瓦片，未命中请求； gConserveMemory 收尾（FreePage 其他分辨率 + FreeNotVisible）。
     /// boundsOverride 非空 = 外壳冻结帧（右键拖拽缩放）传入的整页冻结矩形：冻结几何与当前视口不在同一坐标系，
-    /// 用实时视口裁剪会把缩小/夹边后仍应显示的区域裁成空白；同时跳过按实时几何回收缓存（会误删冻结帧还在用的替身瓦片）。</summary>
-    public int Paint(int pageNo, Rect pageOnScreen, bool renderMissing, float zoom, Rect? boundsOverride = null)
+    /// 用实时视口裁剪会把缩小/夹边后仍应显示的区域裁成空白；同时跳过按实时几何回收缓存（会误删冻结帧还在用的替身瓦片）。
+    /// skipConserve = 仅发渲染请求、不回收缓存（冻结预览保持期间按实时几何请求目标瓦片，仍要保住冻结帧的替身）。</summary>
+    public int Paint(int pageNo, Rect pageOnScreen, bool renderMissing, float zoom, Rect? boundsOverride = null, bool skipConserve = false)
     {
+        // 保底 res0：每帧兜底检查（命中即返回，开销=一次线性扫缓存）；覆盖手势期等不走 RequestVisibleTargetTiles 的路径。
+        EnsureFallbackBase(pageNo);
         // zoom 由外壳 Draw 显式传入（与 dest 矩形同一来源/同一时刻）——显示端几何与
         // 请求端（_liveZoom）在 ChangeView 异步落地窗口内可能短暂分叉，显示必须自洽。
         ushort targetRes = GetTileRes(pageNo, zoom);
@@ -1136,7 +1436,7 @@ internal sealed class TileRenderCache : IDisposable
         }
 
         // 冻结帧期间不回收：FreePageLocked/FreeNotVisible 都按实时几何判断，冻结画面还在用的替身会被当成不可见删掉。
-        if (GConserveMemory && boundsOverride == null)
+        if (GConserveMemory && boundsOverride == null && !skipConserve)
         {
             if (!neededScaling)
             {
@@ -1147,6 +1447,74 @@ internal sealed class TileRenderCache : IDisposable
         }
 
         return renderDelayMin;
+    }
+
+    /// <summary>收集视口内目标分辨率的瓦片：几何取整/裁剪必须与 Paint 一致，否则判定/请求范围与实际绘制错位。</summary>
+    private void CollectVisibleTargetTiles(int pageNo, Rect pageOnScreen, float zoom,
+        System.Collections.Generic.List<TilePosition> tiles)
+    {
+        ushort targetRes = GetTileRes(pageNo, zoom);
+        pageOnScreen = new Rect(
+            Math.Round(pageOnScreen.X), Math.Round(pageOnScreen.Y),
+            Math.Round(pageOnScreen.Width), Math.Round(pageOnScreen.Height));
+        Rect bounds = PageFrameViewPort(pageOnScreen);
+
+        var queue = new System.Collections.Generic.List<TilePosition> { new TilePosition(0, 0, 0) };
+        int qi = 0;
+        while (qi < queue.Count)
+        {
+            TilePosition tile = queue[qi++];
+            Rect tileOnScreen = GetTileOnScreen(pageNo, zoom, tile, pageOnScreen);
+            if (tileOnScreen.IsEmpty) continue;
+            tileOnScreen.Intersect(pageOnScreen);
+            Rect isect = bounds;
+            isect.Intersect(tileOnScreen);
+            if (isect.IsEmpty) continue;
+
+            if (tile.Res >= targetRes)
+            {
+                tiles.Add(tile);
+                continue;
+            }
+            queue.Add(new TilePosition((ushort)(tile.Res + 1), (ushort)(tile.Row * 2), (ushort)(tile.Col * 2)));
+            queue.Add(new TilePosition((ushort)(tile.Res + 1), (ushort)(tile.Row * 2), (ushort)(tile.Col * 2 + 1)));
+            queue.Add(new TilePosition((ushort)(tile.Res + 1), (ushort)(tile.Row * 2 + 1), (ushort)(tile.Col * 2)));
+            queue.Add(new TilePosition((ushort)(tile.Res + 1), (ushort)(tile.Row * 2 + 1), (ushort)(tile.Col * 2 + 1)));
+        }
+    }
+
+    /// <summary>冻结预览解除条件 + GPU 预上传：当前视口内目标分辨率的瓦片是否已全部精确缓存（有图，无替身）；
+    /// 已就绪但还没有 GPU 副本的顺手上传（在预览保持帧里分摊，避免切换帧集中拷贝卡顿）。</summary>
+    public bool EnsureAllTargetTiles(int pageNo, Rect pageOnScreen, float zoom)
+    {
+        var tiles = new System.Collections.Generic.List<TilePosition>();
+        CollectVisibleTargetTiles(pageNo, pageOnScreen, zoom, tiles);
+        bool allReady = true;
+        for (int i = 0; i < tiles.Count; i++)
+        {
+            TilePosition tile = tiles[i];
+            BitmapCacheEntry? entry;
+            bool ok;
+            lock (_cacheAccess)
+            {
+                entry = FindLocked(_host, pageNo, 0, zoom, tile);
+                ok = entry != null && entry.HasBitmap;
+                if (!ok && entry != null) DropCacheEntryLocked(entry);
+            }
+            if (!ok)
+            {
+                allReady = false;
+                continue;
+            }
+            // 引用计数留在手上（Refs>1）→ 解锁上传期间条目不会被同瓦片新渲染淘汰；上传完再归还引用。
+            if (entry!.Gpu == null)
+            {
+                try { _host.PrepareTileBitmap(entry); } catch { }
+            }
+            lock (_cacheAccess) DropCacheEntryLocked(entry);
+            if (!entry.HasBitmap) allReady = false;
+        }
+        return allReady;
     }
 
     private sealed class TileComparer : System.Collections.Generic.IComparer<TilePosition>

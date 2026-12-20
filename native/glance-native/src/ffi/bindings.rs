@@ -594,6 +594,43 @@ pub extern "C" fn memory_free(ptr: *mut u8, len: u64) {
     })
 }
 
+/// Allocate a zeroed buffer compatible with memory_free(ptr, len) (Box<[u8]> backing).
+/// 供批量瓦片切块给每颗瓦片分配独立缓冲。
+#[unsafe(no_mangle)]
+pub extern "C" fn memory_alloc(len: u64) -> *mut u8 {
+    safe_ffi!(std::ptr::null_mut() => {
+        let v = vec![0u8; len as usize];
+        Box::into_raw(v.into_boxed_slice()) as *mut u8
+    })
+}
+
+/// 从一张 BGRA 大缓冲（行宽 src_w 像素）复制子矩形 (rel_x, rel_y, w, h) 到紧凑目标缓冲（行宽 w 像素）。
+#[unsafe(no_mangle)]
+pub extern "C" fn copy_bgra_rect(
+    src: *const u8,
+    src_w: u32,
+    rel_x: u32,
+    rel_y: u32,
+    dst: *mut u8,
+    w: u32,
+    h: u32,
+) {
+    safe_ffi!(() => {
+        if src.is_null() || dst.is_null() || w == 0 || h == 0 {
+            return;
+        }
+        let src_stride = src_w as usize * 4;
+        let dst_stride = w as usize * 4;
+        unsafe {
+            for y in 0..h as usize {
+                let s = src.add((rel_y as usize + y) * src_stride + rel_x as usize * 4);
+                let d = dst.add(y * dst_stride);
+                std::ptr::copy_nonoverlapping(s, d, dst_stride);
+            }
+        }
+    })
+}
+
 // ============================================================================
 // Headless crash reproduction (right-click drag-zoom crash investigation)
 // ============================================================================

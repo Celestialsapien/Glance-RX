@@ -713,6 +713,8 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
         double newY = Math.Clamp(cy * target + EffectiveCenterY(target, Viewer.ViewportHeight)
             - Viewer.ViewportHeight / 2.0, 0, maxY);
 
+        _zoomHoldPreview = false;
+        _renderCache?.CancelBatchRendering(this);
         Viewer.ChangeView(newX, newY, target, disableAnimation: true);
     }
 
@@ -754,6 +756,7 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
         StopPanApplyTimer();
         StopZoomApplyTimer(); // 新一段手势重新播种：清残留的右键下发定时器（若非右键手势，StepZoomFrame 不会重开）
         _zoomAnimCommitting = false; // 清提交标志：避免读到上一动画残留的 _zoomAnimCurrent*(可能=0) 造成首帧闪到顶部
+        _renderCache?.CancelBatchRendering(this); // 新手势/改目标：吞掉旧的目标批量预取
         // 冻结画布视口快照：整段手势的偏移与居中量都用同一视口，杜绝滚动条出现/消失引发的起止错位闪帧。
         _vpW = Viewer.ViewportWidth;
         _vpH = Viewer.ViewportHeight;
@@ -805,10 +808,12 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
         _zoomOmega = ZoomSpringOmega;
         _isSmoothZooming = true;
         EnsureFramePump();
+        PrefetchTargetTiles(); // 目标已确定：动画一开始就按目标倍率合批预取（右键拖拽仍在松手时才调）
     }
 
-    /// <summary>起一段全新的缩放手势：弹簧从 z0 起步（位置与速度归零）、目标 z1，并播种重光栅节流基准。</summary>
-    private void BeginZoomGesture(double z0, double z1, double omega, bool fromRightDrag)
+    /// <summary>起一段全新的缩放手势：弹簧从 z0 起步（位置与速度归零）、目标 z1，并播种重光栅节流基准。
+    /// freezeGeometry=false 专供布局切换重锚（页面 LayoutRect 已随布局变化，不能沿用旧几何冻结）。</summary>
+    private void BeginZoomGesture(double z0, double z1, double omega, bool fromRightDrag, bool freezeGeometry = true)
     {
         _vpW = Viewer.ViewportWidth;
         _vpH = Viewer.ViewportHeight;
@@ -817,18 +822,26 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
         _zoomLog.Target = Math.Log(z1);
         _zoomOmega = omega;
         _zoomFromRightDrag = fromRightDrag;
+        _zoomHoldPreview = false;   // 新手势接管显示，废弃上一轮未完成的预览保持
+        _renderCache?.CancelBatchRendering(this);   // 新手势吞掉旧手势的在途预取
         // 【必须播种画布插值态】GetViewState 在 _isSmoothZooming 期间【只】读 _zoomAnimCurrent*。
         // 这些字段默认 0，不播种则缩放尽头(MaxZoom/MinZoom)按下并推动时起点按 0 换算。
         _zoomAnimCurrentFactor = z0;
         _zoomAnimCurrentH = _liveZoom > 0 ? _liveH : Viewer.HorizontalOffset;
         _zoomAnimCurrentV = _liveZoom > 0 ? _liveV : Viewer.VerticalOffset;
-        if (fromRightDrag)
+        if (freezeGeometry)
         {
-            // 右键拖拽：瓦片几何/倍率锁在起手帧，逐帧输出同一批瓦片内容；
+            // 所有平滑缩放（右键/双击/按钮/Ctrl+滚轮）：瓦片几何/倍率锁在起手帧，逐帧输出同一批瓦片内容；
             // 每帧只做（冻结几何 → 当前视图）的逐页仿射，切断逐瓦片重算取整/factor 的细碎蠕动。
             _zoomFreezeZ = z0;
             _zoomFreezeH = _zoomAnimCurrentH;
             _zoomFreezeV = _zoomAnimCurrentV;
+        }
+        else
+        {
+            _zoomFreezeZ = 0;
+            _zoomFreezeH = 0;
+            _zoomFreezeV = 0;
         }
     }
 
@@ -1118,14 +1131,20 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
     /// <summary>缩放收尾：精确落到目标视图，一次性对齐 ScrollViewer，再补一次可见页 瓦片队列 —— 动画期只做 1/3 倍频程量化的近似键，落定后按精确倍率补齐。</summary>
     private void FinishZoom()
     {
+        bool wasRightDrag = _zoomFromRightDrag;
         _isSmoothZooming = false;
         _zoomFromRightDrag = false;
+        // 所有平滑缩放（右键松手/双击/按钮/Ctrl+滚轮；布局重锚无冻结基准）：目标瓦片就绪前继续画冻结拉伸帧。
+        _zoomHoldPreview = _zoomFreezeZ > 0;
         StopZoomApplyTimer();               // 停掉右键拖拽的下发定时器，避免与提交竞态/残留空转
         _lastZoomEndTime = DateTime.UtcNow;
         _zoomLog.SnapToTarget();
 
         // RenderCache（1:1 Sumatra）：缩放落定 = zoomReal 变化。旧 zoom 的瓦片留作替身
-        double zt = _zoomAnimTargetFactor;
+        // ScrollViewer.ZoomFactor/ChangeView 均为 float：目标倍率先按 (float) 规范，缓存键/显示/回读同源，
+        // 否则 double 目标与 float 回读之间约 1/4 的目标值产生 1 ulp 差 → 目标瓦片白渲染一轮。
+        double zt = (double)(float)_zoomAnimTargetFactor;
+        _zoomAnimTargetFactor = zt;
         // 目标偏移按【落定时刻】的视口/内容尺寸重解：动画期间窗口可能被拉伸过。
         // 用预测视口解目标 → 目标与落地状态自洽，滚动条跳变不再让画布居中量跳变（起止闪错位帧的根因）。
         PredictViewport(zt, out double pvW, out double pvH);
@@ -1151,6 +1170,8 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
         if (!_isSmoothZooming) return;
         _isSmoothZooming = false;
         _zoomFromRightDrag = false;
+        _zoomHoldPreview = false;
+        _renderCache?.CancelBatchRendering(this);
         StopZoomApplyTimer();               // 停掉右键拖拽的下发定时器，避免与提交竞态/残留空转
         _lastZoomEndTime = DateTime.UtcNow;
         _zoomLog.Reset(_zoomLog.Value);
@@ -1362,6 +1383,7 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
     private void HandlePointerWheel(PointerRoutedEventArgs e)
     {
         CancelPendingRestore(); // 用户滚轮（滚动/Ctrl缩放）优先于未落定的还原，防止回拽
+        if (_zoomHoldPreview) _renderCache?.CancelBatchRendering(this);   // 打断落定预览才作废旧目标批次；连续滚动不打断平移/滚动批次
         var props = e.GetCurrentPoint(Viewer).Properties;
         double delta = props.MouseWheelDelta;
 
@@ -1521,7 +1543,7 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
         _layoutTargetZoom = z1;
 
         // 弹簧：用代码里现成的"快"档（右键拖拽缩放那档，≈165ms），与侧边栏 0.15s 滑窗同一量级。
-        BeginZoomGesture(z0, z1, RightZoomSpringOmega, fromRightDrag: false);
+        BeginZoomGesture(z0, z1, RightZoomSpringOmega, fromRightDrag: false, freezeGeometry: false);
         _zoomOmega = RightZoomSpringOmega;
         _isSmoothZooming = true;
         EnsureFramePump();
@@ -2765,6 +2787,12 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
         this.PointerMoved += Viewer_PointerMoved;
         this.PointerReleased += Viewer_PointerReleased;
         this.PointerCaptureLost += Viewer_PointerCaptureLost;
+        // 原生滚动条滑块捕获指针后其 PointerReleased 多被标记 handled，普通事件收不到：
+        // 用 handledEventsToo 捕获任意位置松手/取消，拖拽结束立即发 union 批量。
+        this.AddHandler(UIElement.PointerReleasedEvent,
+            new PointerEventHandler((s, e) => OnPointerUpEndScrollBarDrag("released")), true);
+        this.AddHandler(UIElement.PointerCanceledEvent,
+            new PointerEventHandler((s, e) => OnPointerUpEndScrollBarDrag("canceled")), true);
         // （窗口外/标题栏/非子元素区域）后 PointerMoved 不再触发、手势无法自愈。
         this.PointerExited += Viewer_PointerExited;
         // ── 滚动条滑块拖拽抑制（对齐 Sumatra 快拖静止行为，避免长时间 CPU 风暴）──
@@ -2859,6 +2887,8 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
         _pendingRestore = null;
         _restoreRetries = 0;    // 同上：丢弃上一文档可能排队的还原重试
         _liveH = 0; _liveV = 0; _liveZoom = 1.0;
+        _zoomHoldPreview = false;
+        _zoomFreezeZ = 0; _zoomFreezeH = 0; _zoomFreezeV = 0;
         _currentPage = -1;
         _lastZoomNotified = -1;
         uint count = await svc.GetPageCountAsync();
@@ -3197,6 +3227,37 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
             NotifyViewState();
             ViewportChanged?.Invoke(this, EventArgs.Empty);
             return;
+        }
+
+        // 外部 ViewChanged（原生滚动条滑块拖动/轨道跳转；Thumb 钩子在某些模板下不触发，不能只依赖它）：
+        // 用旧 _live* 与 Viewer 偏移差识别「不是本控制器自同步的」外部滚动；IsIntermediate 是拖拽飞行帧。
+        bool externalViewChange = _pendingRestore == null && !_layoutSwitchInFlight
+            && (Math.Abs(Viewer.HorizontalOffset - _liveH) > 0.5
+                || Math.Abs(Viewer.VerticalOffset - _liveV) > 0.5);
+        if (externalViewChange)
+        {
+            long nowTicks = Stopwatch.GetTimestamp();
+            bool recentExternal = _lastExternalScrollTicks != 0 &&
+                (nowTicks - _lastExternalScrollTicks) * 1000.0 / Stopwatch.Frequency < ScrollDragSettleDelayMs;
+            _lastExternalScrollTicks = nowTicks;
+            if (e.IsIntermediate) _sawIntermediateScroll = true;
+            bool endingIntermediateDrag = !e.IsIntermediate && _sawIntermediateScroll;
+            if (endingIntermediateDrag)
+            {
+                EndScrollBarDrag();            // 连续拖拽的落地帧：立即置 pending 批量
+            }
+            else if (e.IsIntermediate || recentExternal)
+            {
+                BeginScrollBarDrag();          // 连续外部滚动：飞行态，位置停下即出图
+            }
+            else if (_isScrollBarDragging)
+            {
+                EndScrollBarDrag();            // 慢速/孤立落地帧：立即置 pending 批量
+            }
+            else
+            {
+                _scrollBarBatchPending = true; // 一次性外部跳转：下一帧立即 union 批量
+            }
         }
 
         // 停稳（idle 滚动/缩放落定）：把实时镜像同步成 Viewer 当前值，确保 _live* 始终是权威最近视图
@@ -8768,16 +8829,65 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
         {
             // 瓦片引擎内部全是物理像素、且几何在【未旋转页帧】（与 Sumatra 同单位同帧）。
             double dpi = _dpiScale > 0 ? _dpiScale : 1.0;
-            // 右键拖拽：瓦片几何与倍率冻结在起手帧。Paint 的 targetRes / 替身 / factor / 采样取整
+            // 所有平滑缩放：目标确定即可预取（非右键手势目标从起手固定；右键拖拽目标随移动变化，松手后才开始）。
+            if (_isSmoothZooming && _zoomFreezeZ > 0 && (!_zoomFromRightDrag || !_isRightZooming))
+                PrefetchTargetTiles();
+            // 所有平滑缩放：瓦片几何与倍率冻结在起手帧。Paint 的 targetRes / 替身 / factor / 采样取整
             // 只由 (zoom, pageOnScreen) 决定，冻结后逐帧输出完全相同的瓦片内容；缩放观感由逐页
             // 仿射承担。页集合仍按当前视图选，Paint 的裁剪框改传整页冻结矩形 —— 否则冻结坐标下的
             // 当前视口≠(0,0,vpW,vpH)，缩小/夹边露出的区域会被裁成空白。
-            bool tileFrozen = _zoomFromRightDrag && _zoomFreezeZ > 0;
+            // 落定后的预览保持：只要目标倍率瓦片还没在视口内全部就绪，就继续画冻结拉伸帧，
+            // 避免解冻后第一帧把旧瓦片最近邻放大铺到新几何上的"颗粒过渡态"；视口/手势一变即放弃保持。
+            bool holdPreview = _zoomHoldPreview
+                && !_isSmoothZooming && !_isRightZooming && !_isWheelScrolling
+                && !_isDragPanning && _zoomFreezeZ > 0;
+            if (_zoomHoldPreview && !holdPreview)
+                _zoomHoldPreview = false;
+            bool tileFrozen = (_isSmoothZooming || holdPreview) && _zoomFreezeZ > 0;
+            if (holdPreview)
+            {
+                // 按实时几何跑一遍 Paint（绘制会话置空 → 只做 BFS 发缺图请求），并检查目标 res
+                // 是否已全部精确缓存；就绪则本帧直接走实时路径画清晰帧，否则继续冻结拉伸帧。
+                float liveZoomPx = (float)(z * 96.0 / 72.0 * dpi);
+                bool ready = true;
+                _drawDs = null;
+                foreach (var (p, dest) in visible)
+                {
+                    PageFrameForTiles(dest, out var livePx, out _);
+                    try { cache.RequestVisibleTargetTiles(this, p.Index, livePx, liveZoomPx); }
+                    catch { }
+                    if (!cache.EnsureAllTargetTiles(p.Index, livePx, liveZoomPx)) ready = false;
+                }
+                _drawDs = ds;
+                if (ready || !cache.IsBusy())
+                {
+                    // 就绪 → 本帧切清晰；无在途请求却未就绪（请求被丢弃等）→ 放弃保持，退回实时路径自愈。
+                    _zoomHoldPreview = false;
+                    tileFrozen = false;
+                }
+                else
+                {
+                    tileFrozen = true;
+                }
+            }
             double drawZ = tileFrozen ? _zoomFreezeZ : z;
             double drawH = tileFrozen ? _zoomFreezeH : hOff;
             double drawV = tileFrozen ? _zoomFreezeV : vOff;
             float zoomPx = (float)(drawZ * 96.0 / 72.0 * dpi);
-            bool renderMissing = !_isSmoothZooming && !_isRightZooming;
+            // 滚动条滑块飞行期（位置仍在变化）：不发任何请求（含 Paint 逐颗），避免中间视口风暴；
+            // 位置一停下（定时器立即置 _isScrollBarDragging=false）或松手 → 下一帧对当前视口做一次 union 批量。
+            bool scrollBarFlight = _isScrollBarDragging;
+            bool scrollBarBatch = !tileFrozen &&
+                (_isScrollBarDragging ? !scrollBarFlight : _scrollBarBatchPending);
+            // 平移/滚轮滚动：Paint 只画已缓存瓦片，缺失可见瓦片统一走 union 批量，避免逐颗独立渲染。
+            bool panScrollBatch = !tileFrozen && (_isDragPanning || _isWheelScrolling || scrollBarBatch);
+            // 静态目标视图统一合批：首屏恢复、页码/缩略图跳转、无动画缩放、缩放提交窗口、布局重锚后的静止帧，
+            // 都按当前 Draw 几何把可见缺图合成一次 union 请求。只排除仍在进行中的手势/预览保持。
+            bool staticBatch = !tileFrozen && !_isSmoothZooming && !_isRightZooming
+                && !_isWheelScrolling && !_isDragPanning && !scrollBarBatch && !scrollBarFlight
+                && !holdPreview;
+            bool batchRequest = panScrollBatch || staticBatch;
+            bool renderMissing = !_isSmoothZooming && !_isRightZooming && !tileFrozen && !batchRequest && !scrollBarFlight;
             int rot = _rotation;
             var savedTransform = ds.Transform;
             foreach (var (p, dest) in visible)
@@ -8828,10 +8938,16 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
                     pageXf = pageXf * rotM;
                 }
                 ds.Transform = pageXf;
+                if (batchRequest)
+                {
+                    try { cache.RequestVisibleTargetTiles(this, p.Index, pageOnScreenPx, zoomPx); }
+                    catch { }
+                }
                 try { cache.Paint(p.Index, pageOnScreenPx, renderMissing, zoomPx, tileFrozen ? pageOnScreenPx : null); }
                 catch { }
                 ds.Transform = savedTransform;
             }
+            if (_scrollBarBatchPending) _scrollBarBatchPending = false;
         }
         else
         {
@@ -8967,8 +9083,16 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
         GetViewState(out z, out hOff, out vOff);
         if (z <= 0) return false;
 
-        double vpW = _vpW;
-        double vpH = _vpH;
+        CollectVisiblePages(z, hOff, vOff, visible);
+        return true;
+    }
+
+    /// <summary>按指定 (z,h,v) 收集与视口相交的页及屏幕页矩形；实时绘制与松手预取共用同一套筛选/几何。</summary>
+    private void CollectVisiblePages(double z, double hOff, double vOff,
+        List<(GpuPageInfo Page, Rect Dest)> visible)
+    {
+        var pages = _pages;
+        double vpW = _vpW, vpH = _vpH;
 
         ComputeViewAnchor(z, out double centerX, out double centerY);
 
@@ -8997,7 +9121,6 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
 
             visible.Add((p, dest));
         }
-        return true;
     }
 
     /// <summary>页 dest（旋转后屏幕矩形）对应的【未旋转】绘制矩形：交换宽高、同中心。 rot==0 时即 dest 本身。瓦片引擎（TileRenderCache）的一切几何都在这个帧里 —— 出图恒未旋转，</summary>
@@ -9045,6 +9168,7 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
 
     private void ShutdownRenderCache()
     {
+        _zoomHoldPreview = false;
         var cache = _renderCache;
         _renderCache = null;
         if (cache == null) return;
@@ -9174,31 +9298,39 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
         try { GlanceRXNative.memory_free(data, (ulong)length); } catch { }
     }
 
+    /// <summary>惰性把 CPU 位图上传为 GPU 副本（仅 UI 线程）：GPU 就位后释放 native 缓冲；失败保留 CPU 位图下次再试。</summary>
+    private void EnsureTileGpu(BitmapCacheEntry entry)
+    {
+        if (entry.Gpu != null) return;
+        if (entry.Pixels == IntPtr.Zero) return;
+        var device = ScreenCanvas?.Device;
+        if (device == null) return;
+        int bmpW = entry.BitmapW, bmpH = entry.BitmapH;
+        int len = bmpW * bmpH * 4;
+        if (len <= 0 || len > entry.PixelsLen) return;
+        try
+        {
+            // Win2D 必须先有一块托管内存才能建 CanvasBitmap（CreateFromBytes），
+            var scratch = EnsureUploadScratch(len);
+            System.Runtime.InteropServices.Marshal.Copy(entry.Pixels, scratch, 0, len);
+            entry.Gpu = CanvasBitmap.CreateFromBytes(device, scratch, bmpW, bmpH,
+                DirectXPixelFormat.B8G8R8A8UIntNormalized);
+            entry.GpuBytes = len;
+        }
+        catch { return; }
+        // GPU 副本已就位 → native 那份再无任何读取点（Sumatra 必须留是因为它 GDI 直 blit
+        entry.ReleaseCpuBitmap(this);
+    }
+
+    void ITileRenderHost.PrepareTileBitmap(BitmapCacheEntry entry) => EnsureTileGpu(entry);
+
     /// <summary>BlitPixmapRegion 对应物：GPU 位图惰性创建（CPU 位图仍是缓存真身，与 Sumatra 一致）， 上采样 NN / 缩小 Linear（硬性规则）。仅 UI 线程 Draw 帧内被 Paint 调用。</summary>
     void ITileRenderHost.DrawTileBitmap(BitmapCacheEntry entry, Rect target, Rect source)
     {
         var ds = _drawDs;
         if (ds == null) return;
-        if (entry.Gpu == null)
-        {
-            if (entry.Pixels == IntPtr.Zero) return;
-            var device = ScreenCanvas?.Device;
-            if (device == null) return;
-            int len = entry.BitmapW * entry.BitmapH * 4;
-            if (len <= 0 || len > entry.PixelsLen) return;
-            try
-            {
-                // Win2D 必须先有一块托管内存才能建 CanvasBitmap（CreateFromBytes），
-                var scratch = EnsureUploadScratch(len);
-                System.Runtime.InteropServices.Marshal.Copy(entry.Pixels, scratch, 0, len);
-                entry.Gpu = CanvasBitmap.CreateFromBytes(device, scratch, entry.BitmapW, entry.BitmapH,
-                    DirectXPixelFormat.B8G8R8A8UIntNormalized);
-                entry.GpuBytes = len;
-            }
-            catch { return; }
-            // GPU 副本已就位 → native 那份再无任何读取点（Sumatra 必须留是因为它 GDI 直 blit
-            entry.ReleaseCpuBitmap(this);
-        }
+        EnsureTileGpu(entry);
+        if (entry.Gpu == null) return;
         // 上采样判定：目标与源同为像素单位才可比（target 传画布前才换算）。
         bool upsample = target.Width > source.Width || target.Height > source.Height;
         var interp = upsample ? CanvasImageInterpolation.NearestNeighbor : CanvasImageInterpolation.Linear;
@@ -9213,10 +9345,13 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
     // 400% 快拖 115 页时每个中间视口都全速发请求，而 MuPDF JPEG
     // 逐行顺序解码使瓦片成本 ∝ 瓦片 Y 偏移（page 114 实测页顶 36ms → 页底 352~454ms），
 
-    private const int ScrollDragSettleDelayMs = 180;
+    // 连续外部滚动识别窗口：ViewChanged 间隔 < 此值视为同一段连续拖拽（区别于孤立跳转）。
+    // 仅用于状态机判定，不参与出图时机 —— 出图由位置停止检测（定时器）与松手共同决定，无等待。
+    private const int ScrollDragSettleDelayMs = 60;
     private bool _isScrollBarDragging;
-    private bool _scrollDragSettleQueued;
-    private long _scrollDragLastMoveTicks;
+    private bool _scrollBarBatchPending;   // 滚动条停稳/松手后下一帧对当前视口做一次 union 批量
+    private long _lastExternalScrollTicks;
+    private bool _sawIntermediateScroll;
     private double _scrollDragLastH = double.NaN;
     private double _scrollDragLastV = double.NaN;
     private Microsoft.UI.Dispatching.DispatcherQueueTimer? _scrollDragSettleTimer;
@@ -9272,19 +9407,25 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
         _verticalScrollBar.Margin = new Thickness(m.Left, top, m.Right, m.Bottom);
     }
 
+    /// <summary>任意松手/取消（handledEventsToo）如果正处于滚动条拖拽，立即结束飞行态并请求当前视口 union 批量。</summary>
+    private void OnPointerUpEndScrollBarDrag(string why)
+    {
+        if (!_isScrollBarDragging) return;
+        EndScrollBarDrag();
+    }
+
     /// <summary>滚动条滑块拖拽开始。两路入口：内置 ScrollBar Thumb 冒泡（本类自捕）+ 分屏 SyncScrollBar（MainPage 转发）。</summary>
     public void BeginScrollBarDrag()
     {
         // 幂等重置（不做 _isScrollBarDragging 早退）：万一上一次 DragCompleted 因指针捕获丢失
         _scrollDragLastH = _liveH;
         _scrollDragLastV = _liveV;
-        _scrollDragLastMoveTicks = Stopwatch.GetTimestamp();
-        _scrollDragSettleQueued = false;
         _isScrollBarDragging = true;
+        _scrollBarBatchPending = false;
         if (_scrollDragSettleTimer == null)
         {
             _scrollDragSettleTimer = DispatcherQueue.CreateTimer();
-            _scrollDragSettleTimer.Interval = TimeSpan.FromMilliseconds(64);
+            _scrollDragSettleTimer.Interval = TimeSpan.FromMilliseconds(16);
             _scrollDragSettleTimer.Tick += ScrollDragSettleTick;
         }
         _scrollDragSettleTimer.Start();
@@ -9294,13 +9435,14 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
     {
         if (!_isScrollBarDragging) return;
         _isScrollBarDragging = false;
+        _scrollBarBatchPending = true;
+        _sawIntermediateScroll = false;
         _scrollDragSettleTimer?.Stop();
-        _scrollDragSettleQueued = false;
         QueueVisiblePages();
         InvalidateBoth();
     }
 
-    // 拖拽中静止检测：位移停 ≥ScrollDragSettleDelayMs → 视为慢速/暂停，对当前视口补一次请求；
+    // 拖拽中静止检测：位置一旦不再变化（相邻两次 tick 相同）→ 立即结束飞行态并出图，无任何额外等待。
     private void ScrollDragSettleTick(object? sender, object? e)
     {
         if (!_isScrollBarDragging) { _scrollDragSettleTimer?.Stop(); return; }
@@ -9308,18 +9450,15 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
         {
             _scrollDragLastH = _liveH;
             _scrollDragLastV = _liveV;
-            _scrollDragLastMoveTicks = Stopwatch.GetTimestamp();
-            _scrollDragSettleQueued = false;
-            return;
+            return;   // 仍在移动 → 保持飞行态，抑制出图
         }
-        if (_scrollDragSettleQueued) return;
-        double idleMs = (Stopwatch.GetTimestamp() - _scrollDragLastMoveTicks) * 1000.0 / Stopwatch.Frequency;
-        if (idleMs >= ScrollDragSettleDelayMs)
-        {
-            _scrollDragSettleQueued = true;
-            QueueVisiblePages();
-            InvalidateBoth();
-        }
+        // 位置已停下 → 立即出图（延迟上限 = 定时器周期 16ms，纯为检测所需，无人为等待）
+        _isScrollBarDragging = false;
+        _scrollBarBatchPending = true;
+        _sawIntermediateScroll = false;
+        _scrollDragSettleTimer?.Stop();
+        QueueVisiblePages();
+        InvalidateBoth();
     }
 
     private void ScrollBarThumb_DragStarted(object? sender, Microsoft.UI.Xaml.Controls.Primitives.DragStartedEventArgs e)
@@ -9328,42 +9467,17 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
     private void ScrollBarThumb_DragCompleted(object? sender, Microsoft.UI.Xaml.Controls.Primitives.DragCompletedEventArgs e)
         => EndScrollBarDrag();
 
+    /// <summary>可见页渲染请求已统一到 Draw 的 batchRequest（union 合批），这里不再按页/预测链逐颗发请求，
+    /// 避免单颗根瓦片先占住串行 render_lock、把当前视口的 union 批次挡在后面（滚动条停稳后逐块出图）。
+    /// 本函数只做活动时间戳与 worker flush 记账。</summary>
     private void QueueVisiblePages()
     {
-        // 滚动条滑块拖拽飞行期：抑制渲染请求（缓存瓦片照画、视口照常移动，画布由 ViewChanged→
-        if (_isScrollBarDragging &&
-            (Stopwatch.GetTimestamp() - _scrollDragLastMoveTicks) * 1000.0 / Stopwatch.Frequency < ScrollDragSettleDelayMs)
+        // 滚动条滑块拖拽飞行期：抑制渲染请求（缓存瓦片照画、视口照常移动）。
+        // 位置一停下（定时器立即结束飞行态）就不再抑制，与松手路径一致。
+        if (_isScrollBarDragging)
         {
             return;
         }
-        var cache = _renderCache;
-        int first, last;
-        lock (_lock)
-        {
-            first = -1; last = -1;
-            var pages = _pages;
-            for (int i = 0; i < pages.Count; i++)
-            {
-                if (PageVisibleLocked(i)) { if (first < 0) first = i; last = i; }
-            }
-        }
-        if (cache == null || first < 0) return;
-
-        // 缩放弹簧动画期不发请求：Sumatra 无逐帧动画，zoom 变更即发；Glance 的弹簧每帧改 z，
-        if (!_isSmoothZooming && !_isRightZooming)
-        {
-            for (int i = first; i <= last; i++) cache.RequestRendering(this, i);
-
-            // 预测链：kMaxPredictiveRequests=2（单页行布局，Sumatra 双页模式才是 ±2）。
-            int[] pred = new int[2];
-            int nPred = 0;
-            if (last + 1 < _pages.Count) pred[nPred++] = last + 1;
-            if (first - 1 >= 0) pred[nPred++] = first - 1;
-            if (nPred > 0) cache.RequestPredictiveRendering(this, last, pred, nPred);
-
-            for (int i = last; i >= first; i--) cache.RequestRendering(this, i);
-        }
-
         _lastRenderActivityTicks = Stopwatch.GetTimestamp();
         EnsureWorkerCacheFlush();
     }
@@ -9407,11 +9521,13 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
 
     private bool _isDragPanning;
     private bool _isRightZooming;
-    // 右键拖拽缩放的瓦片几何冻结基准（起手帧的 zoom/offset）。期间 targetRes / 替身 / factor /
-    // 采样取整全部恒定，缩放观感由逐页仿射承担；_zoomFromRightDrag 归零（落定/打断）即解冻。
+    // 所有平滑缩放共用的瓦片几何冻结基准（起手帧的 zoom/offset）。期间 targetRes / 替身 / factor /
+    // 采样取整全部恒定，缩放观感由逐页仿射承担；落定/打断/新手势接管即解冻。
     private double _zoomFreezeZ;
     private double _zoomFreezeH;
     private double _zoomFreezeV;
+    // 落定后：目标倍率瓦片全部就绪前继续画冻结拉伸帧（不展示最近邻放大的替身过渡帧），就绪即切清晰。
+    private bool _zoomHoldPreview;
     private Point _dragStartPos;
     private double _dragStartH;
     private double _dragStartV;
@@ -9516,6 +9632,7 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
     {
         if (_pages.Count == 0) return;
         _canvasClickEditPending = false;     // 新按下 ⇒ 清上一次的"单击已选中卡进编辑"待定（本次按下重新判定）
+        _renderCache?.CancelBatchRendering(this);   // 任何新指针手势接管：旧手势的目标批量预取即作废
 
         // 【动画期间不拦按下，只有待还原未落定才拦】此时 ChangeView 尚未异步落地，继续分发会读到陈旧视图。
         if (_pendingRestore != null)
@@ -9958,11 +10075,39 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
         e.Handled = true;
     }
 
+    /// <summary>所有平滑缩放的目标预取：按最终目标倍率合批请求目标视口瓦片并预上传已就绪瓦片，缩短落定等图。
+    /// 非右键手势从起手即调用；右键拖拽在松手后才调用（拖动目标随移动变化）。不绘制（_drawDs 置空）。</summary>
+    private bool PrefetchTargetTiles()
+    {
+        var cache = _renderCache;
+        if (cache == null || _zoomFreezeZ <= 0 || _zoomAnimTargetFactor <= 0 || _pages.Count == 0) return false;
+        double dpi = _dpiScale > 0 ? _dpiScale : 1.0;
+        double zt = (double)(float)_zoomAnimTargetFactor;   // 与 FinishZoom 的 (float) 规范值一致
+        float targetZoomPx = (float)(zt * 96.0 / 72.0 * dpi);
+        ResolveZoomOffsets(zt, out double th, out double tv);
+        var visible = new List<(GpuPageInfo Page, Rect Dest)>();
+        CollectVisiblePages(zt, th, tv, visible);
+        if (visible.Count == 0) return false;
+        var savedDs = _drawDs;
+        _drawDs = null;
+        bool ready = true;
+        foreach (var (p, dest) in visible)
+        {
+            PageFrameForTiles(dest, out var livePx, out _);
+            try { cache.RequestVisibleTargetTiles(this, p.Index, livePx, targetZoomPx); }
+            catch { }
+            if (!cache.EnsureAllTargetTiles(p.Index, livePx, targetZoomPx)) ready = false;
+        }
+        _drawDs = savedDs;
+        return ready;
+    }
+
     /// <summary>右键拖拽缩放手势结束（松手/移出/捕获丢失）统一收尾。 弹簧仍在推进 → 保证帧泵在跑，由 StepZoomFrame 停稳后收尾 FinishZoom；</summary>
     private void EndRightZoomGesture()
     {
         _isRightZooming = false;
         StopPenCursorHold();
+        PrefetchTargetTiles();   // 松手就开始按目标倍率预取，与弹簧尾段重叠
         if (_isSmoothZooming)
         {
             EnsureFramePump(); // 交给收尾分支：终档批落定 + 零变化收尾（见 StepZoomFrame）
