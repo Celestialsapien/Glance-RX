@@ -8947,6 +8947,34 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
                 catch { }
                 ds.Transform = savedTransform;
             }
+
+            // 相邻页预取：合批 union 只覆盖可见页，滚到露出下一页才开始加载会看到占位色。
+            // 在可见页索引范围外各多取一页（用与 CollectVisiblePages 相同的几何），提前渲染。
+            // 只发请求、不绘制；复用 batchRequest 开关，静止/停稳帧才预取，拖拽飞行期不打扰。
+            if (batchRequest && !tileFrozen && visible.Count > 0)
+            {
+                int minIdx = int.MaxValue, maxIdx = int.MinValue;
+                foreach (var (p, _) in visible)
+                {
+                    if (p.Index < minIdx) minIdx = p.Index;
+                    if (p.Index > maxIdx) maxIdx = p.Index;
+                }
+                ComputeViewAnchor(z, out double pcx, out double pcy);
+                foreach (int idx in new[] { minIdx - 1, maxIdx + 1 })
+                {
+                    if (idx < 0 || idx >= _pages.Count) continue;
+                    var np = _pages[idx];
+                    var nDest = new Rect(
+                        pcx + np.LayoutRect.X * z - hOff,
+                        pcy + np.LayoutRect.Y * z - vOff,
+                        np.LayoutRect.Width * z,
+                        np.LayoutRect.Height * z);
+                    PageFrameForTiles(nDest, out var nPx, out _);
+                    // 相邻页在视口外，默认视口裁剪会算出空集 → 传页自身矩形作 boundsOverride，预取整页目标瓦片。
+                    try { cache.RequestVisibleTargetTiles(this, idx, nPx, zoomPx, nPx); }
+                    catch { }
+                }
+            }
             if (_scrollBarBatchPending) _scrollBarBatchPending = false;
         }
         else

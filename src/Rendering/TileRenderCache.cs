@@ -733,13 +733,13 @@ internal sealed class TileRenderCache : IDisposable
 
     /// <summary>可见目标瓦片拉取（缩放 hold 的预取/落定、平移与滚轮滚动）：把视口内缺图的 targetRes 瓦片
     /// 合并成一次 union 渲染（批量）。在途/排队请求已覆盖的瓦片逐颗剔除，新露出的缺图可继续追加批次。返回是否已全部就绪。</summary>
-    public bool RequestVisibleTargetTiles(object dm, int pageNo, Rect pageOnScreen, float zoom)
+    public bool RequestVisibleTargetTiles(object dm, int pageNo, Rect pageOnScreen, float zoom, Rect? boundsOverride = null)
     {
         if (_host.PauseRendering) return false;
         // 保底 res0：可见页先确保有一张整页低清底图（替身缩放时垫底填缝），与缺图请求并行。
         EnsureFallbackBase(pageNo);
         var tiles = new System.Collections.Generic.List<TilePosition>();
-        CollectVisibleTargetTiles(pageNo, pageOnScreen, zoom, tiles);
+        CollectVisibleTargetTiles(pageNo, pageOnScreen, zoom, tiles, boundsOverride);
 
         var missing = new System.Collections.Generic.List<TilePosition>();
         foreach (var t in tiles)
@@ -1449,15 +1449,16 @@ internal sealed class TileRenderCache : IDisposable
         return renderDelayMin;
     }
 
-    /// <summary>收集视口内目标分辨率的瓦片：几何取整/裁剪必须与 Paint 一致，否则判定/请求范围与实际绘制错位。</summary>
+    /// <summary>收集视口内目标分辨率的瓦片：几何取整/裁剪必须与 Paint 一致，否则判定/请求范围与实际绘制错位。
+    /// boundsOverride 非空时用它代替视口裁剪（相邻页预取传页自身矩形，绕过视口相交判定）。</summary>
     private void CollectVisibleTargetTiles(int pageNo, Rect pageOnScreen, float zoom,
-        System.Collections.Generic.List<TilePosition> tiles)
+        System.Collections.Generic.List<TilePosition> tiles, Rect? boundsOverride = null)
     {
         ushort targetRes = GetTileRes(pageNo, zoom);
         pageOnScreen = new Rect(
             Math.Round(pageOnScreen.X), Math.Round(pageOnScreen.Y),
             Math.Round(pageOnScreen.Width), Math.Round(pageOnScreen.Height));
-        Rect bounds = PageFrameViewPort(pageOnScreen);
+        Rect bounds = boundsOverride ?? PageFrameViewPort(pageOnScreen);
 
         var queue = new System.Collections.Generic.List<TilePosition> { new TilePosition(0, 0, 0) };
         int qi = 0;
