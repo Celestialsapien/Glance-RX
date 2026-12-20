@@ -8948,9 +8948,11 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
                 ds.Transform = savedTransform;
             }
 
-            // 相邻页预取：合批 union 只覆盖可见页，滚到露出下一页才开始加载会看到占位色。
-            // 在可见页索引范围外各多取一页（用与 CollectVisiblePages 相同的几何），提前渲染。
-            // 只发请求、不绘制；复用 batchRequest 开关，静止/停稳帧才预取，拖拽飞行期不打扰。
+            // 相邻页预取：合批 union 只覆盖可见页，滚到露出下一页才加载会看到占位色。
+            // 只预取相邻页的【res0 低清整页底图】（一张几 MB 的图），不取整页目标层级瓦片 ——
+            // 后者在横向布局（适应高度→zoom 大、一页上百颗瓦片）会生成整页 union 请求，
+            // 占住 worker 且切块塞满 128 容量缓存、挤掉视口页瓦片 → 卡死/零星散落。
+            // 滚入时先显示低清底图（非空白），高清瓦片由正常可见页请求流程补齐。
             if (batchRequest && !tileFrozen && visible.Count > 0)
             {
                 int minIdx = int.MaxValue, maxIdx = int.MinValue;
@@ -8959,19 +8961,10 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
                     if (p.Index < minIdx) minIdx = p.Index;
                     if (p.Index > maxIdx) maxIdx = p.Index;
                 }
-                ComputeViewAnchor(z, out double pcx, out double pcy);
                 foreach (int idx in new[] { minIdx - 1, maxIdx + 1 })
                 {
                     if (idx < 0 || idx >= _pages.Count) continue;
-                    var np = _pages[idx];
-                    var nDest = new Rect(
-                        pcx + np.LayoutRect.X * z - hOff,
-                        pcy + np.LayoutRect.Y * z - vOff,
-                        np.LayoutRect.Width * z,
-                        np.LayoutRect.Height * z);
-                    PageFrameForTiles(nDest, out var nPx, out _);
-                    // 相邻页在视口外，默认视口裁剪会算出空集 → 传页自身矩形作 boundsOverride，预取整页目标瓦片。
-                    try { cache.RequestVisibleTargetTiles(this, idx, nPx, zoomPx, nPx); }
+                    try { cache.EnsureFallbackBase(idx); }
                     catch { }
                 }
             }
@@ -9274,17 +9267,16 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
         lock (_lock) return PageVisibleLocked(pageNo);
     }
 
-    /// <summary>DisplayModel::PageVisibleNearby：本行或相邻行任一页可见。 纵向布局每页一行 → 本页 ±1；横向连续全部页同属一行 → 任一页可见。</summary>
+    /// <summary>DisplayModel::PageVisibleNearby：判断页 pageNo 是否落在「可见页集合 ±1 页」的保留范围内。
+    /// 调用方对每个缓存页 c 调用本函数：c 本身可见、或 c-1 可见、或 c+1 可见 → 保留。
+    /// 故保留集 = 所有可见页 ∪ 各可见页前后各一页；一屏可见 N 页就保留 N+2 页（随可见页数量自适应），
+    /// 不是固定 3 页。纵横布局页索引都沿阅读主轴连续排列，统一按页索引 ±1，无布局特例。
+    /// ⚠ 横向布局旧实现返回「任一页可见」→ 所有页都被判为附近，缓存满时 FreeIfFullLocked 淘汰不掉任何条目、
+    ///   FreeNotVisible 也回收不掉滚过的页 → 缓存堆满后新瓦片无法入缓存（零星散落 + 卡死不出图）。</summary>
     bool ITileRenderHost.PageVisibleNearby(int pageNo)
     {
         lock (_lock)
         {
-            if (IsHorizontalLayout)
-            {
-                for (int i = 0; i < _pages.Count; i++)
-                    if (PageVisibleLocked(i)) return true;
-                return false;
-            }
             return PageVisibleLocked(pageNo) || PageVisibleLocked(pageNo - 1) || PageVisibleLocked(pageNo + 1);
         }
     }

@@ -697,49 +697,53 @@ internal sealed class TileRenderCache : IDisposable
         }
     }
 
-    /// <summary>【保底 res0 底图】确保可见页有一张整页低清图常驻缓存，替身缩放时垫底填缝。
-    /// 低 zoom = 整页装进视口（pt→px），与当前倍率无关；只在缺失时请求一次。
-    /// 用【专用 tile 键 Col=ushort.MaxValue】（Res=0）：与主路径 res0 (0,0,0) 完全隔离，
-    ///   请求队列不互相改参、AddEntry 的 FreePage 不互相顶掉；缩到最小时二者共存不闪白。
-    /// 绘制时走 PaintTile 的保底回退查找命中；页滚出可见范围后由 FreeNotVisible 回收。</summary>
+    /// <summary>【整页低清底图】确保该页有一张整页低清图垫底（替身缩放时填缝）。
+    /// 走正常出图队列（RequestBatchRendering）+ 正常在途去重，与瓦片出图同一时机、同一机制，无特例。
+    /// 低 zoom = 整页装进视口；专用 tile 键 Col=MaxValue 与主 res0 隔离，避免同页同键互相顶掉。
+    /// 页滚出可见范围后由 FreeNotVisible 回收。</summary>
     public void EnsureFallbackBase(int pageNo)
     {
         if (_host.PauseRendering) return;
         var tile = new TilePosition(0, 0, ushort.MaxValue);   // 保底专用键
 
-        // 纯查询：不增 Refs（FindLocked 会 Refs++，这里不能直接用它）
+        // 缓存命中检查（纯查询，不增 Refs）
         lock (_cacheAccess)
         {
-            bool found = false;
             for (int i = 0; i < _cacheCount; i++)
             {
                 var e = _cache[i]!;
                 if (e.Dm == _host && e.PageNo == pageNo && e.Tile.Equals(tile) && e.HasBitmap)
-                { found = true; break; }
+                    return;
             }
-            if (found) return;
         }
 
         double ptW = _host.PageWidthPt(pageNo), ptH = _host.PageHeightPt(pageNo);
         var vp = _host.ViewPortSize;
         if (ptW <= 0 || ptH <= 0 || vp.Width <= 0 || vp.Height <= 0) return;
-        // 整页装进视口，留 5% 余量；这是"低清"整页图的固定倍率，与主倍率无关
         float baseZoom = (float)(Math.Min(vp.Width / ptW, vp.Height / ptH) * 0.95);
         if (baseZoom <= 0) return;
 
-        // clearQueueForPage:false → 不冲掉当前视图正在请求的精确瓦片
-        RequestRendering(_host, pageNo, tile, clearQueueForPage: false, zoomOverride: baseZoom);
+        // 正常在途去重：与主瓦片出图同一套 PendingCoversTileLocked
+        lock (_requestAccess)
+        {
+            if (PendingCoversTileLocked(_host, pageNo, baseZoom, tile)) return;
+        }
+
+        // 走正常批量队列：整页矩形一次渲染，worker 切块入缓存（与瓦片出图完全同一路径）
+        int devW = Math.Max(1, (int)Math.Round(ptW * baseZoom));
+        int devH = Math.Max(1, (int)Math.Round(ptH * baseZoom));
+        RequestBatchRendering(_host, pageNo, baseZoom, new[] { tile }, devW, devH, 0, 0, devW, devH);
     }
 
     /// <summary>可见目标瓦片拉取（缩放 hold 的预取/落定、平移与滚轮滚动）：把视口内缺图的 targetRes 瓦片
     /// 合并成一次 union 渲染（批量）。在途/排队请求已覆盖的瓦片逐颗剔除，新露出的缺图可继续追加批次。返回是否已全部就绪。</summary>
-    public bool RequestVisibleTargetTiles(object dm, int pageNo, Rect pageOnScreen, float zoom, Rect? boundsOverride = null)
+    public bool RequestVisibleTargetTiles(object dm, int pageNo, Rect pageOnScreen, float zoom)
     {
         if (_host.PauseRendering) return false;
         // 保底 res0：可见页先确保有一张整页低清底图（替身缩放时垫底填缝），与缺图请求并行。
         EnsureFallbackBase(pageNo);
         var tiles = new System.Collections.Generic.List<TilePosition>();
-        CollectVisibleTargetTiles(pageNo, pageOnScreen, zoom, tiles, boundsOverride);
+        CollectVisibleTargetTiles(pageNo, pageOnScreen, zoom, tiles);
 
         var missing = new System.Collections.Generic.List<TilePosition>();
         foreach (var t in tiles)
@@ -1449,16 +1453,15 @@ internal sealed class TileRenderCache : IDisposable
         return renderDelayMin;
     }
 
-    /// <summary>收集视口内目标分辨率的瓦片：几何取整/裁剪必须与 Paint 一致，否则判定/请求范围与实际绘制错位。
-    /// boundsOverride 非空时用它代替视口裁剪（相邻页预取传页自身矩形，绕过视口相交判定）。</summary>
+    /// <summary>收集视口内目标分辨率的瓦片：几何取整/裁剪必须与 Paint 一致，否则判定/请求范围与实际绘制错位。</summary>
     private void CollectVisibleTargetTiles(int pageNo, Rect pageOnScreen, float zoom,
-        System.Collections.Generic.List<TilePosition> tiles, Rect? boundsOverride = null)
+        System.Collections.Generic.List<TilePosition> tiles)
     {
         ushort targetRes = GetTileRes(pageNo, zoom);
         pageOnScreen = new Rect(
             Math.Round(pageOnScreen.X), Math.Round(pageOnScreen.Y),
             Math.Round(pageOnScreen.Width), Math.Round(pageOnScreen.Height));
-        Rect bounds = boundsOverride ?? PageFrameViewPort(pageOnScreen);
+        Rect bounds = PageFrameViewPort(pageOnScreen);
 
         var queue = new System.Collections.Generic.List<TilePosition> { new TilePosition(0, 0, 0) };
         int qi = 0;
