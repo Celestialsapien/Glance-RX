@@ -741,7 +741,6 @@ internal sealed class TileRenderCache : IDisposable
     {
         if (_host.PauseRendering) return false;
         // 高倍率可见页才需要整页低清底图垫缝；低倍率主路径的 (0,0,0) 本身就是整页图，无需重复渲。
-        // 相邻页预取不受此限——低倍率下正需要提前备好相邻页的整页图，减少滚动空白。
         if (GetTileRes(pageNo, zoom) > 0) EnsureFallbackBase(pageNo);
         var tiles = new System.Collections.Generic.List<TilePosition>();
         CollectVisibleTargetTiles(pageNo, pageOnScreen, zoom, tiles);

@@ -8948,26 +8948,6 @@ public sealed partial class GpuPageView : UserControl, GlanceRX.Rendering.ITileR
                 ds.Transform = savedTransform;
             }
 
-            // 相邻页预取：合批 union 只覆盖可见页，滚到露出下一页才加载会看到占位色。
-            // 只预取相邻页的【res0 低清整页底图】（一张几 MB 的图），不取整页目标层级瓦片 ——
-            // 后者在横向布局（适应高度→zoom 大、一页上百颗瓦片）会生成整页 union 请求，
-            // 占住 worker 且切块塞满 128 容量缓存、挤掉视口页瓦片 → 卡死/零星散落。
-            // 滚入时先显示低清底图（非空白），高清瓦片由正常可见页请求流程补齐。
-            if (batchRequest && !tileFrozen && visible.Count > 0)
-            {
-                int minIdx = int.MaxValue, maxIdx = int.MinValue;
-                foreach (var (p, _) in visible)
-                {
-                    if (p.Index < minIdx) minIdx = p.Index;
-                    if (p.Index > maxIdx) maxIdx = p.Index;
-                }
-                foreach (int idx in new[] { minIdx - 1, maxIdx + 1 })
-                {
-                    if (idx < 0 || idx >= _pages.Count) continue;
-                    try { cache.EnsureFallbackBase(idx); }
-                    catch { }
-                }
-            }
             if (_scrollBarBatchPending) _scrollBarBatchPending = false;
         }
         else
