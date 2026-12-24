@@ -629,7 +629,7 @@ internal sealed class TileRenderCache : IDisposable
     }
 
     public void RequestRendering(object dm, int pageNo, TilePosition tile, bool clearQueueForPage = true,
-        int[]? predictivePages = null, int predictiveOriginPageNo = 0, float? zoomOverride = null)
+        int[]? predictivePages = null, int predictiveOriginPageNo = 0)
     {
         if (_host.PauseRendering) return;
 
@@ -644,7 +644,7 @@ internal sealed class TileRenderCache : IDisposable
 
             // Sumatra 在这里用 dm->GetRotation()（它的位图已烘入 rotation，必须分键）。
             int rotation = NormalizeRotation(0);
-            float zoom = zoomOverride ?? _host.ZoomReal(pageNo);
+            float zoom = _host.ZoomReal(pageNo);
 
             for (int i = 0; i < _nRenderThreads; i++)
             {
@@ -740,8 +740,9 @@ internal sealed class TileRenderCache : IDisposable
     public bool RequestVisibleTargetTiles(object dm, int pageNo, Rect pageOnScreen, float zoom)
     {
         if (_host.PauseRendering) return false;
-        // 保底 res0：可见页先确保有一张整页低清底图（替身缩放时垫底填缝），与缺图请求并行。
-        EnsureFallbackBase(pageNo);
+        // 高倍率可见页才需要整页低清底图垫缝；低倍率主路径的 (0,0,0) 本身就是整页图，无需重复渲。
+        // 相邻页预取不受此限——低倍率下正需要提前备好相邻页的整页图，减少滚动空白。
+        if (GetTileRes(pageNo, zoom) > 0) EnsureFallbackBase(pageNo);
         var tiles = new System.Collections.Generic.List<TilePosition>();
         CollectVisibleTargetTiles(pageNo, pageOnScreen, zoom, tiles);
 
@@ -772,6 +773,14 @@ internal sealed class TileRenderCache : IDisposable
             if (w < missing.Count) missing.RemoveRange(w, missing.Count - w);
         }
         if (missing.Count == 0) return false;
+
+        if (missing.Count == 1)
+        {
+            // 单瓦片直出：union 矩形即该瓦片矩形，切块只会整片 memcpy 一遍。
+            // native 缓冲直接 AddLocked 入缓存，零额外拷贝；多瓦片才走合批 union 省 (N-1) 次 dl.run。
+            RequestRendering(dm, pageNo, missing[0], clearQueueForPage: false);
+            return false;
+        }
 
         GetTileRectDevice(pageNo, zoom, missing[0],
             out int devW, out int devH, out int ux0, out int uy0, out int ux1, out int uy1);
@@ -1387,11 +1396,11 @@ internal sealed class TileRenderCache : IDisposable
     /// skipConserve = 仅发渲染请求、不回收缓存（冻结预览保持期间按实时几何请求目标瓦片，仍要保住冻结帧的替身）。</summary>
     public int Paint(int pageNo, Rect pageOnScreen, bool renderMissing, float zoom, Rect? boundsOverride = null, bool skipConserve = false)
     {
-        // 保底 res0：每帧兜底检查（命中即返回，开销=一次线性扫缓存）；覆盖手势期等不走 RequestVisibleTargetTiles 的路径。
-        EnsureFallbackBase(pageNo);
         // zoom 由外壳 Draw 显式传入（与 dest 矩形同一来源/同一时刻）——显示端几何与
         // 请求端（_liveZoom）在 ChangeView 异步落地窗口内可能短暂分叉，显示必须自洽。
         ushort targetRes = GetTileRes(pageNo, zoom);
+        // 高倍率可见页才补整页低清底图垫缝；低倍率主路径本身就是整页 res0，无需重复渲。
+        if (targetRes > 0) EnsureFallbackBase(pageNo);
         ushort maxRes = GetMaxTileRes(pageNo, 0);
         maxRes = Math.Max(maxRes, targetRes);
 
